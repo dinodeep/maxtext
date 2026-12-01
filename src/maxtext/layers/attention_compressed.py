@@ -1027,13 +1027,10 @@ class DeepseekV4Indexer(nnx.Module):
 
     head_chunk_size = getattr(self.config, "csa_qk_head_chunk_size", 0)
     if use_cudnn_csa:
-      score_inputs = (q, compressed, weights)
-      if return_loss_context:
-        # Selection is discrete. Only the separate native loss owns indexer gradients.
-        score_inputs = jax.tree.map(jax.lax.stop_gradient, score_inputs)
+      # Selection is forward-only, including when the auxiliary loss is disabled.
+      # Keep the live operands separately in the native loss context below.
+      score_inputs = jax.tree.map(jax.lax.stop_gradient, (q, compressed, weights))
       index_scores = dsv4_cudnn.indexer_ratio4(*score_inputs, softmax_scale=self.softmax_scale)
-      if return_loss_context:
-        index_scores = jax.lax.stop_gradient(index_scores)
     elif head_chunk_size > 0:
       # Student chunks indexer heads (indexer_n_heads); teacher path
       # in calculate_csa_indexer_loss chunks query heads (num_query_heads).

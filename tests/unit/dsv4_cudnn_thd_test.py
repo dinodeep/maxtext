@@ -18,7 +18,7 @@ from maxtext.kernels import dsv4_cudnn
 
 @pytest.mark.gpu_only
 @pytest.mark.parametrize("ratio,native_kl", [(4, False), (128, False), (4, True)])
-def test_prepared_thd_matches_independent_sequences(ratio, native_kl, request):
+def test_prepared_thd_matches_independent_sequences(ratio, native_kl):
   if not any(device.platform == "gpu" for device in jax.devices()):
     pytest.skip("requires an SM100 JAX device")
   from cudnn.tensor_adapter import get_compute_capability
@@ -28,15 +28,6 @@ def test_prepared_thd_matches_independent_sequences(ratio, native_kl, request):
   from transformer_engine.jax.attention import SequenceDescriptor
   from transformer_engine.jax.deepseek_v4 import csa_compressor, dsa_sparse_attention
   from maxtext.layers.embeddings import DeepSeekV4RotaryEmbedding
-
-  if native_kl:
-    from transformer_engine.jax import deepseek_v4 as te_dsv4
-
-    def forbidden_backward(*_):
-      raise AssertionError("THD native KL traversed the reference indexer score VJP")
-
-    te_dsv4._dsa_indexer.defvjp(te_dsv4._dsa_indexer_fwd, forbidden_backward)
-    request.addfinalizer(lambda: te_dsv4._dsa_indexer.defvjp(te_dsv4._dsa_indexer_fwd, te_dsv4._dsa_indexer_bwd))
 
   lengths = (131, 257)
   coff = 2 if ratio == 4 else 1
@@ -89,10 +80,8 @@ def test_prepared_thd_matches_independent_sequences(ratio, native_kl, request):
           (jnp.array([seqlens], jnp.int32), jnp.array([counts], jnp.int32)),
           (cu[None], cu_comp[None]),
       )
-      # Exercise the actual MaxText adapter's THD branch, including its VJP.
-      score_inputs = (index_q, index_k, weights)
-      if native_kl:
-        score_inputs = jax.tree.map(jax.lax.stop_gradient, score_inputs)
+      # Selection stays forward-only with or without the native indexer loss.
+      score_inputs = jax.tree.map(jax.lax.stop_gradient, (index_q, index_k, weights))
       scores = dsv4_cudnn.indexer_ratio4(
           *score_inputs,
           softmax_scale=128**-0.5,
@@ -100,8 +89,6 @@ def test_prepared_thd_matches_independent_sequences(ratio, native_kl, request):
           max_seqlen_q=max(seqlens),
           max_seqlen_k=(max(seqlens) + 3) // 4,
       )
-      if native_kl:
-        scores = jax.lax.stop_gradient(scores)
       chosen_scores, chosen = jax.lax.top_k(scores, 4)
       valid = jnp.isfinite(chosen_scores)
       if native_kl:
@@ -123,8 +110,6 @@ def test_prepared_thd_matches_independent_sequences(ratio, native_kl, request):
             )
             * 1e-4
         )
-      else:
-        auxiliary = jnp.where(jnp.isfinite(scores), scores, 0).sum() * 1e-4
     else:
       chosen = jnp.broadcast_to(jnp.arange(max(counts)), (sum(seqlens), max(counts)))
       valid = chosen < jnp.array(counts)[seg, None]
@@ -175,6 +160,9 @@ def test_prepared_thd_matches_independent_sequences(ratio, native_kl, request):
   for actual, ref in zip(packed_grads, expected_grads):
     assert np.isfinite(actual).all()
     np.testing.assert_allclose(actual.astype(jnp.float32), ref.astype(jnp.float32), atol=4e-2, rtol=2e-2)
+  if ratio == 4 and not native_kl:
+    for i in (5, 6):
+      np.testing.assert_array_equal(np.asarray(packed_grads[i]), 0)
 
 
 @pytest.mark.parametrize("ratio", [4, 128])

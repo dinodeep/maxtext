@@ -639,10 +639,7 @@ class DeepSeekV4IndexerLossTest(unittest.TestCase):
 
   @pytest.mark.gpu_only
   def test_native_bshd_sparse_kl_matches_reference_gradients(self):
-    # The sentinel must replace the registered private VJP to detect traversal.
-    # pylint: disable=protected-access
     from maxtext.kernels import dsv4_cudnn  # pylint: disable=import-outside-toplevel
-    from transformer_engine.jax import deepseek_v4 as te_dsv4  # pylint: disable=import-outside-toplevel
 
     config = self._get_config(indexer_sparse_training=True, indexer_topk=2)
     attn = self._init_csa_attention(config)
@@ -692,17 +689,7 @@ class DeepSeekV4IndexerLossTest(unittest.TestCase):
           jax.value_and_grad(lambda *xs: loss(*xs, native=False), argnums=(0, 1, 2, 3, 4))
       )(*operands)
 
-      # Replace the actual registered VJP, not merely the Python function's name.
-      def forbidden_backward(*_):
-        raise AssertionError("native BSHD loss traversed the reference score backward")
-
-      te_dsv4._dsa_indexer.defvjp(te_dsv4._dsa_indexer_fwd, forbidden_backward)
-      try:
-        value, actual = jax.jit(jax.value_and_grad(lambda *xs: loss(*xs, native=True), argnums=(0, 1, 2, 3, 4)))(
-            *operands
-        )
-      finally:
-        te_dsv4._dsa_indexer.defvjp(te_dsv4._dsa_indexer_fwd, te_dsv4._dsa_indexer_bwd)
+      value, actual = jax.jit(jax.value_and_grad(lambda *xs: loss(*xs, native=True), argnums=(0, 1, 2, 3, 4)))(*operands)
     np.testing.assert_allclose(np.asarray(value), np.asarray(expected_value), atol=2e-5, rtol=2e-5)
     for got, ref in zip(actual[:3], expected[:3]):
       np.testing.assert_array_equal(np.asarray(got[1]), np.zeros(got[1].shape, np.float32))
