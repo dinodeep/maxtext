@@ -22,7 +22,7 @@ import jax.numpy as jnp
 _CSA_BATCH_AXES = ("data", "fsdp", "fsdp_transpose", "expert")
 
 
-def compress_ratio4(kv: Any, gate: Any, position_bias: Any) -> Any:
+def compress_ratio4(kv: jax.Array, gate: jax.Array, position_bias: jax.Array) -> jax.Array:
   """Runs the differentiable ratio-4 overlap compressor, before RMSNorm/RoPE."""
   from transformer_engine.jax.deepseek_v4 import csa_compressor_batched  # pylint: disable=import-outside-toplevel
 
@@ -41,7 +41,7 @@ def compress_ratio4(kv: Any, gate: Any, position_bias: Any) -> Any:
   return out
 
 
-def compress_ratio128(kv: Any, gate: Any, position_bias: Any) -> Any:
+def compress_ratio128(kv: jax.Array, gate: jax.Array, position_bias: jax.Array) -> jax.Array:
   """Runs the differentiable ratio-128 HCA (non-overlapping) compressor, before RMSNorm/RoPE.
 
   Returns ``[batch, sequence // 128, width]``; a trailing partial window is dropped.
@@ -63,20 +63,22 @@ def compress_ratio128(kv: Any, gate: Any, position_bias: Any) -> Any:
 
 
 def indexer_ratio4(
-    q: Any,
-    compressed_k: Any,
-    weights: Any,
+    q: jax.Array,
+    compressed_k: jax.Array,
+    weights: jax.Array,
     *,
     softmax_scale: float,
     sequence_descriptor: Any = None,
     max_seqlen_q: int | None = None,
     max_seqlen_k: int | None = None,
-) -> Any:
-  """Ratio-4 scores for dense BHSD queries or caller-prepared THD queries.
+) -> jax.Array:
+  """Forward-only ratio-4 scores for dense BHSD or caller-prepared THD queries.
 
   THD requires a TE SequenceDescriptor for one contiguous pack and static
   bounds. Columns index each query's own compressed segment, not global KV.
   This low-level path does not enable packed training in CompressedAttention.
+  Training callers detach selection inputs and pass live operands separately
+  to ``indexer_sparse_kl_loss_ratio4``.
   """
   if q.ndim == 3:
     from transformer_engine.jax.deepseek_v4 import dsa_indexer  # pylint: disable=import-outside-toplevel
@@ -107,20 +109,20 @@ def indexer_ratio4(
 
 
 def indexer_sparse_kl_loss_ratio4(  # pylint: disable=too-many-positional-arguments
-    q,
-    compressed_k,
-    weights,
-    scores,
-    indices,
-    target,
+    q: jax.Array,
+    compressed_k: jax.Array,
+    weights: jax.Array,
+    scores: jax.Array,
+    indices: jax.Array,
+    target: jax.Array,
     *,
     softmax_scale,
     eps=1e-8,
     sequence_descriptor=None,
     max_seqlen_q=None,
     max_seqlen_k=None,
-):
-  """Scalar BSHD/THD KL sum; normalization/coefficient belong to the model loss."""
+) -> jax.Array:
+  """Scalar KL sum for BHSD/THD queries; normalization/coefficient belong to the model loss."""
   from transformer_engine.jax.deepseek_v4 import dsa_indexer_sparse_kl_loss  # pylint: disable=import-outside-toplevel
 
   if q.ndim == 3:
@@ -153,15 +155,15 @@ def indexer_sparse_kl_loss_ratio4(  # pylint: disable=too-many-positional-argume
 
 
 def sparse_attention_ratio4(
-    q: Any,
-    local_kv: Any,
-    compressed_kv: Any,
-    compressed_mask: Any,
-    sinks: Any,
+    q: jax.Array,
+    local_kv: jax.Array,
+    compressed_kv: jax.Array,
+    compressed_mask: jax.Array,
+    sinks: jax.Array,
     *,
     indexer_topk: int = 512,
     window_size: int = 128,
-) -> Any:
+) -> jax.Array:
   """Runs combined 512 compressed + 128 local-token sparse attention."""
   from transformer_engine.jax.deepseek_v4 import dsa_sparse_attention_batched  # pylint: disable=import-outside-toplevel
 
@@ -204,14 +206,14 @@ def sparse_attention_ratio4(
 
 
 def sparse_attention_hca(
-    q: Any,
-    local_kv: Any,
-    compressed_kv: Any,
-    sinks: Any,
+    q: jax.Array,
+    local_kv: jax.Array,
+    compressed_kv: jax.Array,
+    sinks: jax.Array,
     *,
     compress_ratio: int = 128,
     window_size: int = 128,
-) -> Any:
+) -> jax.Array:
   """Runs HCA attention (sliding window + every causally complete compressed block).
 
   Equivalent to ``HCAStaticMask``: query ``t`` sees local tokens ``t - window + 1 .. t``

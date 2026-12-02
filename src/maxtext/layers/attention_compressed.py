@@ -924,7 +924,7 @@ class DeepseekV4Indexer(nnx.Module):
       model_mode: Execution mode (train, prefill, or autoregressive).
       cache: Optional Indexer KV cache instance for inference.
       return_scores: Whether to return (final_indices, index_scores).
-      return_loss_context: Append live BSHD indexer operands for the native sparse KL.
+      return_loss_context: Append live indexer operands, with BHSD queries, for the native sparse KL.
 
     Returns:
       A tuple (top_k_indices, indexer_scores) where indexer_scores is None when return_scores=False.
@@ -1185,7 +1185,7 @@ class DeepseekV4CSACompressor(BaseDeepseekCompressor):
       indexer_cache: Optional Indexer KV cache instance for inference.
       use_indexer: Whether to run the indexer to compute sparse attention masks.
       return_indexer_scores: Whether to return indexer scores along with compressed KV and mask.
-      return_loss_context: Append optional native BSHD indexer loss operands.
+      return_loss_context: Append optional native indexer loss operands, with BHSD queries.
 
     Returns:
       compressed_kv: The pooled KV tensors.
@@ -2076,7 +2076,7 @@ class CompressedAttention(Attention):
       position_ids: Token position IDs [batch, q_len] or None.
       sparse_loss: Whether to use sparse loss.
       scaling_factor: The scaling factor for the loss.
-      native_loss_context: Optional live BSHD Q/K/weights/selection/scale tuple.
+      native_loss_context: Optional live Q/K/weights/selection/scale tuple, with BHSD queries.
 
     Returns:
       The computed scalar KL divergence loss.
