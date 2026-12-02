@@ -2136,17 +2136,6 @@ class CompressedAttention(Attention):
     # which is broadcast across all query heads.
     k_vec = compressed_kv[:, :, 0, :] if compressed_kv.ndim == 4 else compressed_kv
 
-    # Student scores: index_scores already contains causal future_mask and segment masking.
-    # In sparse training mode, mask non-selected blocks with DEFAULT_MASK_VALUE.
-    if sparse_loss:
-      student_scores = jnp.where(indexer_mask < (DEFAULT_MASK_VALUE / 2), DEFAULT_MASK_VALUE, indexer_score)
-    else:
-      student_scores = indexer_score
-
-    safe_student_scores = jnp.where(valid_tokens_mask[:, :, None], student_scores, 0.0)
-    log_indexer_probs = jax.nn.log_softmax(safe_student_scores.astype(jnp.float32), axis=-1)
-    log_indexer_probs = jnp.where(valid_tokens_mask[:, :, None], log_indexer_probs, 0.0)
-
     # Query is already scaled by softmax_scale in compressed_query_projection; do not scale again
     head_chunk_size = getattr(self.config, "csa_qk_head_chunk_size", 0)
     if head_chunk_size > 0:
@@ -2208,6 +2197,17 @@ class CompressedAttention(Attention):
       )
       count = jnp.maximum(jnp.sum(valid_tokens_mask.astype(jnp.float32)), 1.0)
       return summed_loss * scaling_factor / count
+
+    # Student scores: index_scores already contains causal future_mask and segment masking.
+    # In sparse training mode, mask non-selected blocks with DEFAULT_MASK_VALUE.
+    if sparse_loss:
+      student_scores = jnp.where(indexer_mask < (DEFAULT_MASK_VALUE / 2), DEFAULT_MASK_VALUE, indexer_score)
+    else:
+      student_scores = indexer_score
+
+    safe_student_scores = jnp.where(valid_tokens_mask[:, :, None], student_scores, 0.0)
+    log_indexer_probs = jax.nn.log_softmax(safe_student_scores.astype(jnp.float32), axis=-1)
+    log_indexer_probs = jnp.where(valid_tokens_mask[:, :, None], log_indexer_probs, 0.0)
 
     # KL Divergence: KL(attention || indexer)
     log_target_probs = jnp.log(target_probs + EPS)

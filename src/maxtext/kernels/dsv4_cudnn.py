@@ -18,9 +18,8 @@ import jax
 import jax.numpy as jnp
 
 
-# CSA is independent between sequences.  Treat every outer data-parallel axis
-# as a batch partition inside TE's shard_map, including MoE EP and FSDP.
-_CSA_BATCH_AXES = ("data", "fsdp", "expert")
+# Match MaxText's default attention/KV batch placement inside TE's shard_map.
+_CSA_BATCH_AXES = ("data", "fsdp", "fsdp_transpose", "expert")
 
 
 def compress_ratio4(kv: Any, gate: Any, position_bias: Any) -> Any:
