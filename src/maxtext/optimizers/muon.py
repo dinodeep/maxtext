@@ -306,6 +306,10 @@ class ShardedMuonDimensionNumbers(NamedTuple):
   output_axis: Sequence[int] | int = 1
   sharding: jax.sharding.NamedSharding | None = None
   split_output_chunks: int = 1
+  # Layout of the k chunks along output_axis: 0 = contiguous ([k, N], MaxText's prefused `wi = [wi_0 | wi_1]`);
+  # b > 0 = interleaved in blocks of b rows ([N/b, k, b], e.g. the cuDNN-native `[E, 2N, K]` wi with gate/up
+  # interleaved in 32-row blocks -> b = 32). Sketch (job 4005799): only the unsharded-output fast path supports it.
+  split_output_block: int = 0
 
 
 MuonDimensionNumbers = ShardedMuonDimensionNumbers
@@ -650,11 +654,25 @@ def orthogonalize(
         split_spec = jax.sharding.PartitionSpec(*(work_spec[:out_ax] + [None, None] + work_spec[out_ax + 1 :]))
         split_sharding = jax.sharding.NamedSharding(sharding.mesh, split_spec)
       explicit_axes = reshape_utils.is_explicit_axes(sharding)
-      split_shape = (*x.shape[:out_ax], k, x.shape[out_ax] // k, *x.shape[out_ax + 1 :])
-      shifted_red = tuple(ax + 1 if ax >= out_ax else ax for ax in reduction_axes)
+      blk = dim_nums.split_output_block
+      if blk:
+        # interleaved: [..., N/b, k, b, ...]; chunk axis (out_ax + 1) is a batch axis, outputs are (N/b, b)
+        assert x.shape[out_ax] % (k * blk) == 0, (x.shape, out_ax, k, blk)
+        split_shape = (*x.shape[:out_ax], x.shape[out_ax] // (k * blk), k, blk, *x.shape[out_ax + 1 :])
+        shifted_red = tuple(ax + 2 if ax > out_ax else ax for ax in reduction_axes)
+        split_out = (out_ax, out_ax + 2)
+        if split_sharding is not None:
+          ws = list(work_sharding.spec) + [None] * (x.ndim - len(work_sharding.spec))
+          split_sharding = jax.sharding.NamedSharding(
+              sharding.mesh, jax.sharding.PartitionSpec(*(ws[:out_ax] + [None, None, None] + ws[out_ax + 1 :]))
+          )
+      else:
+        split_shape = (*x.shape[:out_ax], k, x.shape[out_ax] // k, *x.shape[out_ax + 1 :])
+        shifted_red = tuple(ax + 1 if ax >= out_ax else ax for ax in reduction_axes)
+        split_out = (out_ax + 1,)
       split_dim_nums = ShardedMuonDimensionNumbers(
           reduction_axis=shifted_red,
-          output_axis=(out_ax + 1,),
+          output_axis=split_out,
           sharding=split_sharding,
           split_output_chunks=1,
       )
