@@ -1839,8 +1839,9 @@ class MoEGeneral(BaseModel):
       description=(
           "Pass enable_ep_overlap=True to te_moe.moe(): EP dispatch/combine overlapped with CuTeDSL grouped GEMMs "
           "(no fallback: TE runs the overlap or raises). Bootstraps NCCL EP with num_topk=num_experts_per_tok and "
-          "max_num_sms=te_moe_ep_max_num_sms (must be > 0). Needs NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP "
-          "in the environment, or te_moe_ep_overlap_kernel_dir. Requires te_moe_block=True and mlp_bias=False."
+          "max_num_sms=te_moe_ep_max_num_sms (must be > 0) and sets NVTE_MOE_OVERLAP=1 and "
+          "NVTE_ENABLE_CUTEDSL_BACKEND=1 before it (the grouped GEMMs come from the cuDNN frontend package). "
+          "Requires te_moe_block=True and mlp_bias=False."
       ),
   )
   te_moe_native_weight_layout: bool = Field(
@@ -1850,13 +1851,6 @@ class MoEGeneral(BaseModel):
           "in alternating 32-row blocks and wo [E, embed, mlp] (te_moe.moe cudnn_native_weight_layout=True, "
           "fc2_native_weight_layout=True). Initial values equal the default layout's (same RNG draws). Not "
           "checkpoint-compatible with the default layout. Requires te_moe_block=True (hence prefuse_moe_weights)."
-      ),
-  )
-  te_moe_ep_overlap_kernel_dir: str = Field(
-      "",
-      description=(
-          "EPCompOverlap CuTeDSL gemm/ tree for te_moe_enable_ep_overlap: if set, exported as NVTE_MOE_OVERLAP "
-          "(and NVTE_ENABLE_CUTEDSL_BACKEND=1) before the TE EP bootstrap. Empty keeps the environment as is."
       ),
   )
   te_moe_ep_max_num_sms: NonNegativeInt = Field(

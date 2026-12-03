@@ -44,7 +44,6 @@ class TeMoeBootstrapTest(unittest.TestCase):
         emb_dim=7168,
         dtype=jnp.bfloat16,
         te_moe_enable_ep_overlap=False,
-        te_moe_ep_overlap_kernel_dir="",
         te_moe_ep_max_num_sms=0,
     )
     self.mesh = mock.MagicMock(shape={"fsdp": 4, "expert": 4})
@@ -138,10 +137,9 @@ class TeMoeBootstrapTest(unittest.TestCase):
   def test_ep_overlap_bootstrap_sets_topk_sms_and_env(self):
     self.config.te_moe_enable_ep_overlap = True
     self.config.te_moe_ep_max_num_sms = 24
-    self.config.te_moe_ep_overlap_kernel_dir = "/kernels/gemm"
     with mock.patch.dict("os.environ", {}, clear=False):
       self.bootstrap_batch()
-      self.assertEqual(os.environ["NVTE_MOE_OVERLAP"], "/kernels/gemm")
+      self.assertEqual(os.environ["NVTE_MOE_OVERLAP"], "1")
       self.assertEqual(os.environ["NVTE_ENABLE_CUTEDSL_BACKEND"], "1")
     self.assertEqual(self.bootstrap.call_args.kwargs["max_num_sms"], 24)
     self.assertEqual(self.bootstrap.call_args.kwargs["num_topk"], 8)

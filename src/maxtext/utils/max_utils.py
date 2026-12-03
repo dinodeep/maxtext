@@ -1518,11 +1518,11 @@ def maybe_bootstrap_te_moe(config, mesh, shaped_batch):
 
   bootstrap_kwargs = {"max_num_sms": config.te_moe_ep_max_num_sms}
   if config.te_moe_enable_ep_overlap:
-    # The overlap env must be set before the bootstrap; NCCL EP needs the top-k to select the pull-push flow
-    # whose readiness signals the overlapped GEMMs follow.
-    if config.te_moe_ep_overlap_kernel_dir:
-      os.environ["NVTE_MOE_OVERLAP"] = config.te_moe_ep_overlap_kernel_dir
-      os.environ["NVTE_ENABLE_CUTEDSL_BACKEND"] = "1"
+    # The overlap env must be set before the bootstrap: TE's MoE overlap toggle and the CuTeDSL backend that
+    # loads its grouped GEMMs (from the cuDNN frontend package). NCCL EP needs the top-k to select the
+    # pull-push flow whose readiness signals the overlapped GEMMs follow.
+    os.environ["NVTE_MOE_OVERLAP"] = "1"
+    os.environ["NVTE_ENABLE_CUTEDSL_BACKEND"] = "1"
     bootstrap_kwargs["num_topk"] = config.num_experts_per_tok
 
   with jax.set_mesh(mesh), mesh:
