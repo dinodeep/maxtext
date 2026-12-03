@@ -20,6 +20,7 @@ ShardedMuonDimensionNumbers with physical NamedSharding for various MaxText
 models.
 """
 
+import os
 from typing import Tuple
 
 from flax import nnx
@@ -87,6 +88,8 @@ def get_maxtext_muon_weight_dimension_numbers(model, config=None, mesh=None, ver
         split_chunks = (
             2 if prefuse_moe_weights and muon_utils.is_prefused_moe_wi_path(path_strings, shape=val_shape) else 1
         )
+        if os.environ.get("MUON_DISABLE_WI_SPLIT", "0") == "1":  # job 4005799 ablation hack: fused wi as ONE matrix
+          split_chunks = 1
         return smdn(
             reduction_axis=dim_num.reduction_axis,
             output_axis=dim_num.output_axis,

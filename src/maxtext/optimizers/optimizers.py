@@ -15,6 +15,7 @@
 # pylint: disable=bare-except, consider-using-generator, too-many-positional-arguments
 """Utils that are only interesting to MaxText."""
 
+import os
 import re
 from typing import Any
 from flax import nnx
@@ -345,7 +346,7 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None):
     base_opt = optax.sgd(learning_rate_schedule)
   elif config.opt_type == "muon":
     muon_type = getattr(config, "muon_type", "optax_muon")
-    if config.decoder_block == DecoderBlockType.DEEPSEEK4:
+    if config.decoder_block == DecoderBlockType.DEEPSEEK4 and os.environ.get("MUON_NS_STEPS5", "0") != "1":
       ns_coeffs = [(3.4445, -4.7750, 2.0315)] * 8 + [(2.0, -1.5, 0.5)] * 2
       ns_steps = 10
     else:

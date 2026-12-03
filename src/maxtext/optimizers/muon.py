@@ -16,12 +16,19 @@
 
 import functools
 import math
+import os
 from typing import Any, Callable, Literal, NamedTuple, Sequence
 
 import jax
 import jax.numpy as jnp
 from maxtext.optimizers import reshape_utils
 import optax
+
+
+def _env_flag(name: str) -> bool:
+  """Opt-in perf flags of job 4005799 (default off; read at trace time)."""
+  return os.environ.get(name, "0").lower() not in ("", "0", "false")
+
 
 _PRECONDITIONINGS = ["frobenius", "spectral", "aol", "schatten"]
 Preconditioning = Literal["frobenius", "spectral", "aol", "schatten"]
@@ -138,12 +145,72 @@ def _schatten_first_newton_schulz_iteration(
   return coeffs[0] * x + b_times_x(b, x, flat_sharding=flat_sharding)
 
 
+def _dot_native(eq, a, b, out_sharding=None, explicit=False):
+  """bf16 x bf16 -> bf16 einsum (fp32 accumulation inside cuBLAS); the GEMM writes bf16 directly, so there is no fp32
+  [B,m,n] result + separate convert pass (upstream requests preferred_element_type=f32 and then casts)."""
+  if explicit:
+    return jnp.einsum(eq, a, b, out_sharding=out_sharding)
+  res = jnp.einsum(eq, a, b)
+  if out_sharding is not None:
+    res = jax.lax.with_sharding_constraint(res, out_sharding)
+  return res
+
+
+def _folded_newton_schulz_iteration(
+    x: jax.Array,
+    coeffs: jax.Array,
+    flat_sharding: jax.sharding.NamedSharding | None = None,
+    prescale: bool = False,
+    eps: float = 1e-8,
+) -> jax.Array:
+  """MUON_NS_FOLD=1: X <- M X with M = c0 I + c1 A + c2 A^2 built on the small m x m matrix (fp32 math, one fusion).
+
+  All three GEMMs write bf16 directly (fp32 accumulate). No m x n elementwise pass remains (upstream: fp32 GEMM
+  outputs + converts + `c0 * X + B X`). With `prescale=True` the Frobenius pre-normalization is folded in too
+  (input X unnormalized): ||X||_F^2 = trace(X X^T), A = s^2 X X^T, X1 = (s M) X.
+  """
+  explicit = reshape_utils.is_explicit_axes(flat_sharding)
+  xxt_sh = _get_xxt_out_sharding(flat_sharding)
+  use_syrk = _env_flag("MUON_NS_SYRK")
+  a = None
+  if use_syrk:
+    from maxtext.optimizers import muon_syrk  # pylint: disable=import-outside-toplevel
+
+    a = muon_syrk.syrk_full_or_none(x, flat_sharding)
+  if a is None:
+    use_syrk = False
+    a = _dot_native("...mk,...nk->...mn", x, x, out_sharding=xxt_sh, explicit=explicit)
+  m = a.shape[-1]
+  eye = jnp.eye(m, dtype=jnp.float32)
+  scale = None
+  if prescale:
+    tr = jnp.sum(jnp.diagonal(a, axis1=-2, axis2=-1).astype(jnp.float32), axis=-1, keepdims=True)[..., None]
+    s2 = 1.0 / (tr + eps**2)
+    a = (a.astype(jnp.float32) * s2).astype(x.dtype)
+    scale = jnp.sqrt(s2)
+  a2 = None
+  if use_syrk:  # A is symmetric: A^2 = A A^T -> same SYRK kernel (upper tiles computed, stored to both halves)
+    a2 = muon_syrk.syrk_full_or_none(a, flat_sharding)
+  if a2 is None:
+    a2 = _dot_native("...mk,...nk->...mn", a, a, out_sharding=xxt_sh, explicit=explicit)
+  c = coeffs.astype(jnp.float32)
+  mmat = c[2] * a2.astype(jnp.float32) + c[1] * a.astype(jnp.float32) + c[0] * eye
+  if scale is not None:
+    mmat = mmat * scale
+  res = _dot_native("...mk,...kn->...mn", mmat.astype(x.dtype), x, out_sharding=flat_sharding, explicit=explicit)
+  if flat_sharding is not None:
+    res = reshape_utils.reshard_or_constrain(res, flat_sharding)
+  return res
+
+
 def _base_newton_schulz_iteration(
     x: jax.Array,
     coeffs: jax.Array,
     flat_sharding: jax.sharding.NamedSharding | None = None,
 ) -> jax.Array:
   """Base quintic Newton-Schulz iteration."""
+  if _env_flag("MUON_NS_FOLD"):
+    return _folded_newton_schulz_iteration(x, coeffs, flat_sharding=flat_sharding)
   # Implements Newton-Schulz step f(X) = c_0 X + c_1 (XX^T)X + c_2 (XX^T)^2X,
   # with quintic form f(X) = c_0 X + (c_1 A + c_2 AA)X, where A = XX^T.
   # The NS step has the property f(X) = f(X^T)^T. That is, we can get equivalent
@@ -322,6 +389,8 @@ def get_precond_fn(
       sq_sum = jnp.sum(jnp.square(x), axis=(-2, -1), keepdims=True, dtype=acc_dtype)
       return (x.astype(acc_dtype) * jax.lax.rsqrt(sq_sum + jnp.asarray(eps**2, dtype=acc_dtype))).astype(x.dtype)
 
+    _precond_frobenius._muon_frobenius = True
+    _precond_frobenius._muon_eps = eps
     return _precond_frobenius
   elif preconditioning == "spectral":
     return lambda x: x / (jnp.linalg.norm(x, ord=2, axis=(-2, -1), keepdims=True) + eps)
@@ -373,16 +442,17 @@ def scale_by_muon(
     assert isinstance(state, MuonState)
 
     # Update the momentum buffer
-    mu = optax.tree.update_moment(updates, state.mu, beta, 1)
-    count_inc = optax.safe_increment(state.count)
-    if nesterov:
-      mu_hat = jax.tree.map(
-          lambda m, g: beta * m + (1 - beta) * g,
-          optax.tree.bias_correction(mu, beta, optax.safe_increment(count_inc)),
-          optax.tree.bias_correction(updates, beta, count_inc),
-      )
-    else:
-      mu_hat = optax.tree.bias_correction(mu, beta, count_inc)
+    with jax.named_scope("muon_momentum"):
+      mu = optax.tree.update_moment(updates, state.mu, beta, 1)
+      count_inc = optax.safe_increment(state.count)
+      if nesterov:
+        mu_hat = jax.tree.map(
+            lambda m, g: beta * m + (1 - beta) * g,
+            optax.tree.bias_correction(mu, beta, optax.safe_increment(count_inc)),
+            optax.tree.bias_correction(updates, beta, count_inc),
+        )
+      else:
+        mu_hat = optax.tree.bias_correction(mu, beta, count_inc)
 
     if callable(weight_dimension_numbers):
       resolved_dim_nums = weight_dimension_numbers(updates)
@@ -391,7 +461,8 @@ def scale_by_muon(
     else:
       resolved_dim_nums = weight_dimension_numbers
 
-    packed_items, unpack_fn = _pack_leaves(mu_hat, resolved_dim_nums, use_all_to_all=use_all_to_all)
+    with jax.named_scope("muon_pack"):
+      packed_items, unpack_fn = _pack_leaves(mu_hat, resolved_dim_nums, use_all_to_all=use_all_to_all)
     orthogonalized = [
         orthogonalize(
             x=x,
@@ -404,7 +475,8 @@ def scale_by_muon(
         )
         for x, dim_nums in packed_items
     ]
-    updates = unpack_fn(orthogonalized)
+    with jax.named_scope("muon_unpack"):
+      updates = unpack_fn(orthogonalized)
 
     if adaptive:
       # Scale the orthogonalized updates by the dual norm of the original
@@ -528,6 +600,13 @@ def orthogonalize(
 ) -> jax.Array:
   """Apply Newton-Schulz iterations to a single leaf tensor."""
   reduction_axes, output_axes = _validate_split_output_chunks(x, dim_nums)
+  if _env_flag("MUON_DEBUG_PRINT"):
+    print(
+        f"[muon] orthogonalize shape={tuple(x.shape)} dtype={x.dtype} red={reduction_axes} out={output_axes}"
+        f" k={dim_nums.split_output_chunks} spec={None if dim_nums.sharding is None else dim_nums.sharding.spec}"
+        f" a2a={use_all_to_all}",
+        flush=True,
+    )
   if dim_nums.split_output_chunks > 1:
     out_ax = output_axes[0]
     k = dim_nums.split_output_chunks
@@ -640,9 +719,37 @@ def orthogonalize(
   # 3. We apply Newton-Schulz iterations.
   # 4. We un-reshape and re-reshard the output tensor.
   reshape_fn, unreshape_fn, flat_sharding = get_reshape_fns(x, dim_nums, use_all_to_all=use_all_to_all)
+  if _env_flag("MUON_SHARD_REPLICATED") and flat_sharding is not None:
+    with jax.named_scope("muon_reshape_in"):
+      x_flat0 = reshape_fn(x)
+      sh = _shard_replicated_3d(x_flat0, flat_sharding)
+    if sh is not None:
+      x_sh, new_sh, undo = sh
+      reshape_fn = lambda _y, _x=x_sh: _x  # noqa: E731
+      unreshape_fn = (lambda f, u: (lambda z: f(u(z))))(unreshape_fn, undo)
+      flat_sharding = new_sh
   ns_coeffs_ = ns_coeffs.astype(x.dtype)
 
+  fold_precond = (
+      _env_flag("MUON_NS_FOLD")
+      and _env_flag("MUON_NS_FOLD_PRECOND")
+      and getattr(precond_fn, "_muon_frobenius", False)
+      and ns_step_fn.func is _base_ns_iterator
+  )
+
+  def apply_newton_schulz_folded(y: jax.Array) -> jax.Array:
+    if flat_sharding is not None:
+      y = reshape_utils.reshard_or_constrain(y, flat_sharding)
+    coeffs = ns_coeffs_ if ns_coeffs_.ndim == 2 else jnp.broadcast_to(ns_coeffs_, (int(ns_steps), 3))
+    for i in range(coeffs.shape[0]):
+      y = _folded_newton_schulz_iteration(
+          y, coeffs[i], flat_sharding=flat_sharding, prescale=(i == 0), eps=precond_fn._muon_eps
+      )
+    return y
+
   def apply_newton_schulz(y: jax.Array) -> jax.Array:
+    if fold_precond:
+      return apply_newton_schulz_folded(y)
     y = precond_fn(y)
     if flat_sharding is not None:
       y = reshape_utils.reshard_or_constrain(y, flat_sharding)
@@ -676,9 +783,39 @@ def orthogonalize(
       (_, y), _ = jax.lax.scan(_scan_body, init_carry, ns_coeffs_, unroll=True)
     return y
 
-  x_flat = reshape_fn(x)
-  x_flat_orthogonalized = apply_newton_schulz(x_flat)
-  return unreshape_fn(x_flat_orthogonalized)
+  with jax.named_scope("muon_reshape_in"):
+    x_flat = reshape_fn(x)
+  with jax.named_scope("muon_ns"):
+    x_flat_orthogonalized = apply_newton_schulz(x_flat)
+  with jax.named_scope("muon_reshape_out"):
+    return unreshape_fn(x_flat_orthogonalized)
+
+
+def _shard_replicated_3d(x_flat: jax.Array, flat_sharding):
+  """MUON_SHARD_REPLICATED=1: a fully replicated leaf (o_a_proj, router gate, mHC alphas under pure EP) would be
+  orthogonalized redundantly on every device. Pad its flattened [B, m, n] batch to a multiple of the device count and
+  shard the batch over all active mesh axes, so each device orthogonalizes ceil(B/D) matrices; returns
+  (x_sharded, sharding, undo_fn) where undo_fn slices the padding off and re-replicates (all-gather)."""
+  if flat_sharding is None or any(s is not None and s != () for s in flat_sharding.spec):
+    return None
+  mesh = flat_sharding.mesh
+  active = tuple(ax for ax in mesh.axis_names if mesh.shape[ax] > 1)
+  n_dev = math.prod(mesh.shape[ax] for ax in active)
+  b = x_flat.shape[0]
+  if n_dev <= 1 or b < 2:
+    return None
+  pad = -b % n_dev
+  new_sh = jax.sharding.NamedSharding(
+      mesh, jax.sharding.PartitionSpec(active if len(active) > 1 else active[0], None, None)
+  )
+  y = jnp.pad(x_flat, ((0, pad), (0, 0), (0, 0))) if pad else x_flat
+  y = reshape_utils.reshard_or_constrain(y, new_sh)
+
+  def undo(z):
+    z = reshape_utils.reshard_or_constrain(z, flat_sharding)
+    return z[:b] if pad else z
+
+  return y, new_sh, undo
 
 
 def _get_shape_products(x: jax.Array, dim_nums: ShardedMuonDimensionNumbers) -> tuple[float, float]:
@@ -749,12 +886,13 @@ def scale_by_shape(
     def is_leaf(x):
       return x is None or isinstance(x, (ShardedMuonDimensionNumbers, optax.MaskedNode))
 
-    scaled_updates = jax.tree.map(
-        scaling_fn,
-        updates,
-        resolved_weight_dim_nums,
-        is_leaf=is_leaf,
-    )
+    with jax.named_scope("muon_scale"):
+      scaled_updates = jax.tree.map(
+          scaling_fn,
+          updates,
+          resolved_weight_dim_nums,
+          is_leaf=is_leaf,
+      )
     return scaled_updates, state
 
   # Use the standard empty_state initializer, as this transform is stateless
