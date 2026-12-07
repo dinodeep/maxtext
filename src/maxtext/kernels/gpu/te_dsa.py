@@ -506,7 +506,10 @@ def sparse_indexer_kl_loss(
     token_mask: [B, S] tokens that contribute (padding, segment id 0, does not).
   """
   valid = (cols >= 0) & token_mask[..., None]
-  safe = jnp.maximum(cols, 0)
+  # Unused slots gather distinct rows (their gradients are zero): clamping them all to row 0 serializes the backward
+  # scatter-add of the student keys on one address.
+  spread = jnp.arange(cols.shape[-1], dtype=cols.dtype) % index_k_rows.shape[1]
+  safe = jnp.where(valid, cols, spread)
   has_valid = jnp.any(valid, axis=-1)
 
   # Teacher: two passes over bf16 [B, S, H, W] scores (as upstream `csa_teacher_two_pass`), masked to the selection.
