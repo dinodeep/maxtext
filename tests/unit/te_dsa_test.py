@@ -370,6 +370,38 @@ class TeDsaGpuTest(unittest.TestCase):
         np.testing.assert_array_equal(np.asarray(out[:, sl], np.float32), np.asarray(out_d[:, :n], np.float32))
         start += n
 
+  @pytest.mark.gpu_only
+  def test_indexer_select_packed_equals_alone(self):
+    seq_len, dim = 1024, 128
+    lengths = [5, 3, 130, 600, 200]  # 3 < ratio: no block; then a padding tail
+    seg = jnp.asarray(_segments([lengths], seq_len))
+    k = jax.random.split(jax.random.PRNGKey(2), 4)
+    q = jax.random.normal(k[0], (1, seq_len, 64, dim)).astype(jnp.bfloat16)
+    w = (jax.random.normal(k[1], (1, seq_len, 64)) * 0.1).astype(jnp.float32)
+    kvc = jax.random.normal(k[2], (1, seq_len, 2 * dim)).astype(jnp.bfloat16)
+    gc = jax.random.normal(k[3], (1, seq_len, 2 * dim)).astype(jnp.bfloat16)
+    ape = jnp.zeros((4, 2 * dim))
+    kw = {"ratio": 4, "sm_scale": dim**-0.5, "topk": TOPK, "max_docs_row": seq_len, **self.KW}
+
+    def select(q, kvc, gc, w, seg):
+      index_k = te_dsa.compress(kvc, gc, ape, seg, ratio=4, coff=2, max_docs_row=seq_len, **self.KW)[0]
+      return te_dsa.indexer_select(q, index_k, w, seg, **kw)
+
+    sel = np.asarray(select(q, kvc, gc, w, seg))
+    start = 0
+    for n in lengths:
+      sl = slice(start, start + n)
+
+      def pad(x, sl=sl, n=n):
+        return jnp.zeros_like(x).at[:, :n].set(x[:, sl])
+
+      seg_d = jnp.zeros((1, seq_len), jnp.int32).at[:, :n].set(1)
+      sel_d = np.asarray(select(pad(q), pad(kvc), pad(gc), pad(w), seg_d))
+      np.testing.assert_array_equal(sel[:, sl], sel_d[:, :n])
+      visible = (np.arange(n) + 1) // 4
+      np.testing.assert_array_equal((sel[0, sl] >= 0).sum(-1), np.minimum(visible, TOPK))
+      start += n
+
 
 if __name__ == "__main__":
   unittest.main()

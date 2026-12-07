@@ -16,7 +16,8 @@
 
 Only the inner math of the DeepSeek-V4 attention block runs in TE / cuDNN (SM100):
   * compressor windowed softmax pooling (`csa_compressor`, CSA ratio 4 / HCA ratio 128),
-  * indexer scores (`dsa_indexer`, forward only; top-k is `jax.lax.top_k` on detached scores),
+  * indexer scores (`dsa_indexer`, THD per document when packed, forward only; top-k is `jax.lax.top_k` on detached
+    scores),
   * the attention core softmax(q k^T + sink) v of the CSA, HCA and sliding-window layers (`dsa_sparse_attention`).
 Projections, norms, RoPE, the sink parameter and the output projection stay in MaxText.
 
@@ -313,12 +314,27 @@ def indexer_select(
   q, k, weights = (jax.lax.stop_gradient(x) for x in (q, k, weights))
 
   def body(q, k, weights, seg):
-    rows, seq_len, _, dim = q.shape
+    rows, seq_len, heads, dim = q.shape
     info = build_pack_info(seg, rows * max_docs_row)
-    # One indexer sequence per row: the row's compressed keys laid out as a [rows, W] window (documents never cross
-    # rows), dense causal kernel, then mask every column outside the token's own document in XLA. Identical to a THD
-    # call with one sequence per document (the document mask implies the kernel's row-causal mask), but the kernel
-    # cost does not grow with the static document capacity (THD with `rows * S` slots: 116 ms vs 1.7 ms per call).
+    if max_docs_row > 2:
+      # Packed: one THD indexer sequence per document. Queries are the shard's tokens, keys its compressed table in
+      # THD order (as `compress` writes it), so score columns are already document-relative blocks and the kernel's
+      # causal mask is the document mask. Large capacities (`rows * S` slots) need cuDNN-frontend SM100 score kernels
+      # that schedule tiles over packed tokens: 1.33.0 launches slots x max_seqlen tiles, mostly empty.
+      scores = _te().dsa_indexer(
+          q.reshape(rows * seq_len, heads, dim).astype(jnp.bfloat16),
+          k.reshape(-1, 1, dim).astype(jnp.bfloat16),
+          weights.reshape(rows * seq_len, heads).astype(jnp.bfloat16),
+          ratio=ratio,
+          sm_scale=sm_scale,
+          sequence_descriptor=_thd_descriptor(info, ratio),
+          max_seqlen_q=seq_len,
+          max_seqlen_k=seq_len // ratio,
+      )
+      return select_topk(scores, info, ratio=ratio, topk=topk).reshape(rows, seq_len, -1)
+    # Unpacked (a document and its padding tail per row): one dense causal sequence per row over the row's compressed
+    # keys laid out as a [rows, W] window, the padding document masked in XLA. Same selection as THD, and slightly
+    # faster at 2 slots per row (dense tile grid, no THD metadata).
     total = k.shape[0] * k.shape[1]
     gather, valid, col_offset = row_window_view(info, rows, ratio, total)
     k_rows = jnp.where(valid[..., None], k.reshape(total, dim)[gather], 0)
@@ -342,6 +358,21 @@ def indexer_select(
     return sel.reshape(rows, seq_len, -1)
 
   return _local(body, mesh, batch_axes, (q, k, weights, segment_ids), (), 3)
+
+
+def _thd_descriptor(info: PackInfo, ratio: int):
+  """TE `SequenceDescriptor` of the shard's documents: tokens for queries, `len // ratio` blocks for keys; unused
+  slots are trailing -1 entries (one contiguous pack, as TE's THD indexer requires)."""
+  from transformer_engine.jax.attention import SequenceDescriptor  # pylint: disable=import-outside-toplevel
+
+  slots = info.cu_seqlens.shape[0] - 1
+  used = jnp.arange(slots + 1, dtype=jnp.int32) <= info.num_docs
+  lengths = info.doc_lengths()
+  q_len = jnp.where(used[1:], lengths, -1)[None].astype(jnp.int32)
+  k_len = jnp.where(used[1:], lengths // ratio, -1)[None].astype(jnp.int32)
+  q_off = jnp.where(used, info.cu_seqlens, -1)[None].astype(jnp.int32)
+  k_off = jnp.where(used, info.cu_seqlens_comp(ratio), -1)[None].astype(jnp.int32)
+  return SequenceDescriptor.from_seqlens_and_offsets((q_len, k_len), (q_off, k_off))
 
 
 def sparse_attention(
