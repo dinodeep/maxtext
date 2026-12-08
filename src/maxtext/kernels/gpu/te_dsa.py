@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""TransformerEngine DeepSeek-V4 kernels (`transformer_engine.jax.deepseek_v4`) for `CompressedAttention` on GPU.
+"""TransformerEngine DeepSeek-V4 kernels (`transformer_engine.jax.deepseek`) for `CompressedAttention` on GPU.
 
 Only the inner math of the DeepSeek-V4 attention block runs in TE / cuDNN (SM100):
   * compressor windowed softmax pooling (`csa_compressor`, CSA ratio 4 / HCA ratio 128),
@@ -214,9 +214,9 @@ def row_window_view(info: PackInfo, rows: int, ratio: int, total_comp: int) -> t
 # ---------------------------------------------------------------------------------------------------------------------
 def _te():
   # Optional GPU dependency: transformer_engine is only imported when `use_te_dsa=True`.
-  from transformer_engine.jax import deepseek_v4  # pylint: disable=import-outside-toplevel
+  from transformer_engine.jax import deepseek  # pylint: disable=import-outside-toplevel
 
-  return deepseek_v4
+  return deepseek
 
 
 def te_sparse_kl_available() -> bool:

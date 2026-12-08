@@ -1022,7 +1022,7 @@ class CompressedAttention(BaseModel):
       False,
       description=(
           "DeepSeek-V4 training on NVIDIA SM100 GPUs: run the inner math of the compressed attention with the "
-          "TransformerEngine DeepSeek-V4 kernels (`transformer_engine.jax.deepseek_v4`, cuDNN-frontend `cudnn.ops.dsa`):"
+          "TransformerEngine DeepSeek-V4 kernels (`transformer_engine.jax.deepseek`, cuDNN-frontend `cudnn.ops.dsa`):"
           " the CSA/HCA compressor pooling, the indexer scores (top-k stays `jax.lax.top_k`) and the attention core of "
           "the CSA (ratio 4), HCA (ratio 128) and sliding-window (ratio 0) layers. Projections, norms, RoPE, the sink "
           "and the output projection stay MaxText. Packed sequences are document-local (compressed blocks start at "

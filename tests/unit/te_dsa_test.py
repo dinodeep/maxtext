@@ -296,7 +296,7 @@ class TeDsaConfigTest(unittest.TestCase):
 
 def _te_available():
   try:
-    return importlib.util.find_spec("transformer_engine.jax.deepseek_v4") is not None and jax.default_backend() == "gpu"
+    return importlib.util.find_spec("transformer_engine.jax.deepseek") is not None and jax.default_backend() == "gpu"
   except ImportError:
     return False
 
@@ -306,7 +306,7 @@ def _rel(a, b):
   return np.linalg.norm(a - b) / max(np.linalg.norm(b), 1e-30)
 
 
-@unittest.skipUnless(_te_available(), "needs SM100 and transformer_engine.jax.deepseek_v4 (TE PR #3712)")
+@unittest.skipUnless(_te_available(), "needs SM100 and transformer_engine.jax.deepseek (TE PR #3712)")
 class TeDsaGpuTest(unittest.TestCase):
   """TE kernels through the adapter vs XLA references (bf16 tolerances), and packed == each document alone."""
 
