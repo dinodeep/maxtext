@@ -26,7 +26,7 @@ def test_prepared_thd_matches_independent_sequences(ratio, native_kl):
   if get_compute_capability()[0] < 10:
     pytest.skip("requires SM100")
   from transformer_engine.jax.attention import SequenceDescriptor
-  from transformer_engine.jax.deepseek_v4 import csa_compressor, dsa_sparse_attention
+  from transformer_engine.jax.deepseek import csa_compressor, dsa_sparse_attention
   from maxtext.layers.embeddings import DeepSeekV4RotaryEmbedding
 
   lengths = (131, 257)

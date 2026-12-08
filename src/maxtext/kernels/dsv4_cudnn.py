@@ -18,13 +18,16 @@ import jax
 import jax.numpy as jnp
 
 
-# Match MaxText's default attention/KV batch placement inside TE's shard_map.
-_CSA_BATCH_AXES = ("data", "fsdp", "fsdp_transpose", "expert")
+def _mesh_resource():
+  """Match MaxText's attention/KV batch placement without eagerly importing TE."""
+  from transformer_engine.jax.sharding import MeshResource  # pylint: disable=import-outside-toplevel
+
+  return MeshResource(dp_resource="data", fsdp_resource=("fsdp", "fsdp_transpose"), ep_resource="expert")
 
 
 def compress_ratio4(kv: jax.Array, gate: jax.Array, position_bias: jax.Array) -> jax.Array:
   """Runs the differentiable ratio-4 overlap compressor, before RMSNorm/RoPE."""
-  from transformer_engine.jax.deepseek_v4 import csa_compressor_batched  # pylint: disable=import-outside-toplevel
+  from transformer_engine.jax.deepseek import csa_compressor  # pylint: disable=import-outside-toplevel
 
   batch, sequence, width = kv.shape
   if sequence % 4:
@@ -32,11 +35,11 @@ def compress_ratio4(kv: jax.Array, gate: jax.Array, position_bias: jax.Array) ->
   if gate.shape != kv.shape or position_bias.shape != (4, width):
     raise ValueError(f"expected gate={kv.shape} and position_bias={(4, width)}")
   del batch, width
-  out = csa_compressor_batched(
+  out = csa_compressor(
       kv.astype(jnp.bfloat16),
       gate.astype(jnp.bfloat16),
       position_bias.astype(jnp.float32),
-      batch_axes=_CSA_BATCH_AXES,
+      mesh_resource=_mesh_resource(),
   )
   return out
 
@@ -46,18 +49,18 @@ def compress_ratio128(kv: jax.Array, gate: jax.Array, position_bias: jax.Array) 
 
   Returns ``[batch, sequence // 128, width]``; a trailing partial window is dropped.
   """
-  from transformer_engine.jax.deepseek_v4 import hca_compressor_batched  # pylint: disable=import-outside-toplevel
+  from transformer_engine.jax.deepseek import hca_compressor  # pylint: disable=import-outside-toplevel
 
   _, sequence, width = kv.shape
   if sequence < 128:
     raise ValueError("cuDNN DSv4 HCA requires sequence length >= 128")
   if gate.shape != kv.shape or position_bias.shape != (128, width):
     raise ValueError(f"expected gate={kv.shape} and position_bias={(128, width)}")
-  return hca_compressor_batched(
+  return hca_compressor(
       kv.astype(jnp.bfloat16),
       gate.astype(jnp.bfloat16),
       position_bias.astype(jnp.float32),
-      batch_axes=_CSA_BATCH_AXES,
+      mesh_resource=_mesh_resource(),
       ratio=128,
   )
 
@@ -80,9 +83,9 @@ def indexer_ratio4(
   Training callers detach selection inputs and pass live operands separately
   to ``indexer_sparse_kl_loss_ratio4``.
   """
-  if q.ndim == 3:
-    from transformer_engine.jax.deepseek_v4 import dsa_indexer  # pylint: disable=import-outside-toplevel
+  from transformer_engine.jax.deepseek import dsa_indexer  # pylint: disable=import-outside-toplevel
 
+  if q.ndim == 3:
     return dsa_indexer(
         q.astype(jnp.bfloat16),
         compressed_k[:, None, :].astype(jnp.bfloat16),
@@ -95,14 +98,12 @@ def indexer_ratio4(
     )
   if q.ndim != 4 or any(x is not None for x in (sequence_descriptor, max_seqlen_q, max_seqlen_k)):
     raise ValueError("dense indexer expects BHSD queries without packed metadata")
-  from transformer_engine.jax.deepseek_v4 import dsa_indexer_batched  # pylint: disable=import-outside-toplevel
-
   q_bshd = jnp.transpose(q, (0, 2, 1, 3))
-  return dsa_indexer_batched(
+  return dsa_indexer(
       q_bshd.astype(jnp.bfloat16),
       compressed_k[:, :, None, :].astype(jnp.bfloat16),
       weights.astype(jnp.bfloat16),
-      batch_axes=_CSA_BATCH_AXES,
+      mesh_resource=_mesh_resource(),
       ratio=4,
       sm_scale=softmax_scale,
   )
@@ -123,7 +124,7 @@ def indexer_sparse_kl_loss_ratio4(  # pylint: disable=too-many-positional-argume
     max_seqlen_k=None,
 ) -> jax.Array:
   """Scalar KL sum for BHSD/THD queries; normalization/coefficient belong to the model loss."""
-  from transformer_engine.jax.deepseek_v4 import dsa_indexer_sparse_kl_loss  # pylint: disable=import-outside-toplevel
+  from transformer_engine.jax.deepseek import dsa_indexer_sparse_kl_loss  # pylint: disable=import-outside-toplevel
 
   if q.ndim == 3:
     return dsa_indexer_sparse_kl_loss(
@@ -150,7 +151,7 @@ def indexer_sparse_kl_loss_ratio4(  # pylint: disable=too-many-positional-argume
       target,
       sm_scale=softmax_scale,
       eps=eps,
-      batch_axes=_CSA_BATCH_AXES,
+      mesh_resource=_mesh_resource(),
   )
 
 
@@ -165,7 +166,7 @@ def sparse_attention_ratio4(
     window_size: int = 128,
 ) -> jax.Array:
   """Runs combined 512 compressed + 128 local-token sparse attention."""
-  from transformer_engine.jax.deepseek_v4 import dsa_sparse_attention_batched  # pylint: disable=import-outside-toplevel
+  from transformer_engine.jax.deepseek import dsa_sparse_attention  # pylint: disable=import-outside-toplevel
 
   batch, q_len, heads, head_dim = q.shape
   if (heads, head_dim, indexer_topk, window_size) != (64, 512, 512, 128):
@@ -192,13 +193,13 @@ def sparse_attention_ratio4(
   indices = jnp.concatenate([compressed_indices, local_indices], axis=-1)
   lengths = jnp.full((batch, q_len), indexer_topk + window_size, dtype=jnp.int32)
 
-  out = dsa_sparse_attention_batched(
+  out = dsa_sparse_attention(
       q.astype(jnp.bfloat16),
       kv.astype(jnp.bfloat16),
       indices,
       lengths,
       sinks.astype(jnp.float32),
-      batch_axes=_CSA_BATCH_AXES,
+      mesh_resource=_mesh_resource(),
       indexer_topk=indexer_topk,
       softmax_scale=1.0,
   )
@@ -220,7 +221,7 @@ def sparse_attention_hca(
   and compressed block ``c`` iff ``c < (t + 1) // compress_ratio``. The index list is
   fixed, so the kernel runs without an indexer prefix (``indexer_topk=0``).
   """
-  from transformer_engine.jax.deepseek_v4 import dsa_sparse_attention_batched  # pylint: disable=import-outside-toplevel
+  from transformer_engine.jax.deepseek import dsa_sparse_attention  # pylint: disable=import-outside-toplevel
 
   batch, q_len, heads, head_dim = q.shape
   if (heads, head_dim) != (64, 512):
@@ -248,13 +249,13 @@ def sparse_attention_hca(
   # Visible compressed blocks form a prefix, so trailing entries can be skipped.
   lengths = jnp.broadcast_to((window_size + num_visible[:, 0])[None], (batch, q_len)).astype(jnp.int32)
 
-  out = dsa_sparse_attention_batched(
+  out = dsa_sparse_attention(
       q.astype(jnp.bfloat16),
       kv.astype(jnp.bfloat16),
       indices,
       lengths,
       sinks.astype(jnp.float32),
-      batch_axes=_CSA_BATCH_AXES,
+      mesh_resource=_mesh_resource(),
       indexer_topk=0,
       softmax_scale=1.0,
   )
