@@ -26,7 +26,7 @@ def test_prepared_thd_matches_independent_sequences(ratio, native_kl):
   if get_compute_capability()[0] < 10:
     pytest.skip("requires SM100")
   from transformer_engine.jax.attention import SequenceDescriptor
-  from transformer_engine.jax.deepseek import csa_compressor, dsa_sparse_attention
+  from transformer_engine.jax.deepseek import compressor, dsa_sparse_attention
   from maxtext.layers.embeddings import DeepSeekV4RotaryEmbedding
 
   lengths = (131, 257)
@@ -54,7 +54,7 @@ def test_prepared_thd_matches_independent_sequences(ratio, native_kl):
     cu = jnp.array(np.cumsum((0,) + seqlens), jnp.int32)
     cu_comp = jnp.array(np.cumsum((0,) + counts), jnp.int32)
     capacity = sum(seqlens) // ratio
-    compressed = csa_compressor(values, gates, ape, cu, cu_comp, total_comp=capacity, ratio=ratio, coff=coff)
+    compressed = compressor(values, gates, ape, cu, cu_comp, total_comp=capacity, ratio=ratio, coff=coff)
     # The compressor does not promise initialized capacity padding.
     valid_comp = jnp.arange(capacity) < cu_comp[-1]
     compressed = jnp.where(valid_comp[:, None], compressed, 0)
@@ -70,7 +70,7 @@ def test_prepared_thd_matches_independent_sequences(ratio, native_kl):
     seg = jnp.repeat(jnp.arange(len(seqlens)), jnp.array(seqlens), total_repeat_length=sum(seqlens))
     auxiliary = jnp.array(0.0, jnp.float32)
     if ratio == 4:
-      index_k = csa_compressor(
+      index_k = compressor(
           values[:, :256], gates[:, :256], ape[:, :256], cu, cu_comp, total_comp=capacity, ratio=4, coff=2
       )
       index_k = jnp.where(valid_comp[:, None], index_k, 0)

@@ -27,7 +27,7 @@ def _mesh_resource():
 
 def compress_ratio4(kv: jax.Array, gate: jax.Array, position_bias: jax.Array) -> jax.Array:
   """Runs the differentiable ratio-4 overlap compressor, before RMSNorm/RoPE."""
-  from transformer_engine.jax.deepseek import csa_compressor  # pylint: disable=import-outside-toplevel
+  from transformer_engine.jax.deepseek import compressor  # pylint: disable=import-outside-toplevel
 
   batch, sequence, width = kv.shape
   if sequence % 4:
@@ -35,7 +35,7 @@ def compress_ratio4(kv: jax.Array, gate: jax.Array, position_bias: jax.Array) ->
   if gate.shape != kv.shape or position_bias.shape != (4, width):
     raise ValueError(f"expected gate={kv.shape} and position_bias={(4, width)}")
   del batch, width
-  out = csa_compressor(
+  out = compressor(
       kv.astype(jnp.bfloat16),
       gate.astype(jnp.bfloat16),
       position_bias.astype(jnp.float32),
@@ -51,14 +51,14 @@ def compress_ratio128(kv: jax.Array, gate: jax.Array, position_bias: jax.Array) 
 
   Returns ``[batch, sequence // 128, width]``; a trailing partial window is dropped.
   """
-  from transformer_engine.jax.deepseek import csa_compressor  # pylint: disable=import-outside-toplevel
+  from transformer_engine.jax.deepseek import compressor  # pylint: disable=import-outside-toplevel
 
   _, sequence, width = kv.shape
   if sequence < 128:
     raise ValueError("cuDNN DSv4 HCA requires sequence length >= 128")
   if gate.shape != kv.shape or position_bias.shape != (128, width):
     raise ValueError(f"expected gate={kv.shape} and position_bias={(128, width)}")
-  return csa_compressor(
+  return compressor(
       kv.astype(jnp.bfloat16),
       gate.astype(jnp.bfloat16),
       position_bias.astype(jnp.float32),
