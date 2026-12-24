@@ -1683,6 +1683,25 @@ class MoEGeneral(BaseModel):
       False,
       description="Quantize TE MoE weight shards before the FSDP all-gather; false quantizes after gathering.",
   )
+  te_moe_shared_expert_overlap: bool = Field(
+      False,
+      description=(
+          "Prototype (chain C). The DeepSeek MoE layer passes its shared-expert weights to te_moe.moe(shared_expert=...) "
+          "and skips its own shared expert: the forward runs the SE (MXFP8) inside the overlapped forward combine's PDL "
+          "chain (FC2 -> SE FC1 -> SE FC2 -> push_head -> push_last on the comm SMs -> reduce_head -> reduce_last, "
+          "flag-gated), the backward is TE's routed backward plus the SE backward as separate MXFP8 GEMMs (SE FC1 "
+          "recomputed). Sets the chain-C defaults before the EP bootstrap (combine_push_last_chunk_sms = "
+          "te_moe_ep_max_num_sms; env NVTE_EP_SE_MODE=31, NVTE_EP_SE_SPLIT=1, NCCL_EP_HT_PUSH_LAST_TRIGGER_FIRST=1, "
+          "NVTE_EP_BWD_NO_LAST_CHUNK_SPLIT=1 unless already set). Needs te_moe_block, te_moe_enable_ep_overlap, "
+          "te_gmm_quantization=te_mxfp8 and a SwiGLU shared expert without bias. False: unchanged."
+      ),
+  )
+  te_moe_fused_shared_expert: bool = Field(
+      False,
+      description=(
+          "Superseded by te_moe_shared_expert_overlap (the job-4104413 prototype's TE API is gone); True raises."
+      ),
+  )
   te_moe_enable_ep_overlap: bool = Field(
       False,
       description=(
@@ -8390,6 +8409,15 @@ class MaxTextConfig(
         raise ValueError("te_moe_enable_ep_overlap / te_moe_native_weight_layout require te_moe_block=True.")
       if self.te_moe_native_weight_layout and self.moe_flat_fsdp_weights:
         raise ValueError("te_moe_native_weight_layout=True does not support moe_flat_fsdp_weights=True.")
+      if self.te_moe_shared_expert_overlap and not self.te_moe_enable_ep_overlap:
+        raise ValueError("te_moe_shared_expert_overlap=True requires te_moe_enable_ep_overlap=True.")
+      if self.te_moe_fused_shared_expert:
+        raise ValueError("te_moe_fused_shared_expert is superseded: use te_moe_shared_expert_overlap=True.")
+      if self.te_moe_shared_expert_overlap and (not self.te_moe_block or self.te_gmm_quantization != "te_mxfp8"):
+        raise ValueError(
+            "te_moe_shared_expert_overlap=True requires te_moe_block=True and te_gmm_quantization=te_mxfp8 "
+            "(the shared expert runs MXFP8 in TE's forward-combine chain)."
+        )
       if self.te_moe_enable_ep_overlap and self.mlp_bias:
         raise ValueError("te_moe_enable_ep_overlap=True does not support MoE FFN biases (mlp_bias=True).")
       if self.te_moe_enable_ep_overlap and self.te_moe_ep_max_num_sms <= 0:

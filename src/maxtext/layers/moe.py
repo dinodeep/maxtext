@@ -21,6 +21,7 @@ import enum
 import functools
 import inspect
 import math
+import os
 import random
 from typing import Any, Iterable, NamedTuple, Optional, Tuple, Union
 
@@ -132,12 +133,17 @@ def _get_te_moe_weight_layout_kwargs(moe_fn, native_weight_layout: bool = False)
   return {}
 
 
-def _get_te_moe_overlap_kwargs(moe_fn, enable_ep_overlap: bool) -> dict[str, bool]:
-  """enable_ep_overlap for te_moe.moe(); empty (TE default, off) when the flag is off."""
+def _get_te_moe_overlap_kwargs(
+    moe_fn, enable_ep_overlap: bool, shared_expert_overlap: bool = False
+) -> dict[str, bool]:
+  """enable_ep_overlap for te_moe.moe(); empty (TE default, off) when off. shared_expert_overlap: check TE support."""
   if not enable_ep_overlap:
     return {}
   if "enable_ep_overlap" not in inspect.signature(moe_fn).parameters:
     raise ImportError("te_moe_enable_ep_overlap=True requires TransformerEngine with moe(enable_ep_overlap=...).")
+  if shared_expert_overlap and "shared_expert" not in inspect.signature(moe_fn).parameters:
+    raise ImportError("te_moe_shared_expert_overlap=True requires TransformerEngine with moe(shared_expert=...).")
+  # The shared expert itself is passed as moe(shared_expert=...) (see _te_moe_block).
   return {"enable_ep_overlap": True}
 
 
@@ -6922,8 +6928,13 @@ class RoutedMoE(nnx.Module):
       routing_indices: jax.Array | None = None,
       routing_weights: jax.Array | None = None,
       out_sharding: NamedSharding | None = None,
+      shared_expert: tuple[jax.Array, jax.Array, jax.Array] | None = None,
   ) -> tuple[jax.Array, Optional[jax.Array], Optional[jax.Array]]:
-    """Run TransformerEngine's fused EP MoEBlock using MaxText-owned params."""
+    """Run TransformerEngine's fused EP MoEBlock using MaxText-owned params.
+
+    shared_expert: (wi_0, wi_1, wo) of the shared expert to fuse into TE's overlapped calls
+    (te_moe_shared_expert_overlap, chain C); the output then includes it.
+    """
     try:
       from transformer_engine.jax import moe as te_moe  # pylint: disable=import-outside-toplevel
       from transformer_engine.jax.sharding import MeshResource  # pylint: disable=import-outside-toplevel
@@ -6962,7 +6973,9 @@ class RoutedMoE(nnx.Module):
     checkpoint_kwargs = _get_te_moe_checkpoint_kwargs(te_moe.moe)
     cudnn_gmm_fusion_kwargs = _get_te_moe_cudnn_gmm_fusion_kwargs(self.config.te_moe_disable_cudnn_gmm_fusion)
     weight_layout_kwargs = _get_te_moe_weight_layout_kwargs(te_moe.moe, self.te_native_weight_layout)
-    overlap_kwargs = _get_te_moe_overlap_kwargs(te_moe.moe, self.config.te_moe_enable_ep_overlap)
+    overlap_kwargs = _get_te_moe_overlap_kwargs(
+        te_moe.moe, self.config.te_moe_enable_ep_overlap, self.config.te_moe_shared_expert_overlap
+    )
 
     # Older TE versions take the router arguments directly and do not return expert counts.
     supports_router_info = hasattr(te_moe, "RouterComputationInfo")
@@ -7028,6 +7041,12 @@ class RoutedMoE(nnx.Module):
           "collect_expert_counts": self.should_update_load_balance(),
       }
 
+    se_kwargs = {}
+    if shared_expert is not None:
+      if "shared_expert" not in inspect.signature(te_moe.moe).parameters:
+        raise ImportError("te_moe_shared_expert_overlap=True requires TransformerEngine with moe(shared_expert=...).")
+      # TE runs the shared expert MXFP8 (forward fused in the combine chain, backward unfused).
+      se_kwargs = {"shared_expert": shared_expert}
     # Pass the weights by keyword: the older interface has gate_kernel in the second positional slot.
     te_moe_outputs = te_moe.moe(
         inputs,
@@ -7052,6 +7071,7 @@ class RoutedMoE(nnx.Module):
         **weight_layout_kwargs,
         **overlap_kwargs,
         **checkpoint_kwargs,
+        **se_kwargs,
     )
     if supports_router_info:
       output, lb_loss, total_recv_tokens, expert_counts = te_moe_outputs
@@ -7088,6 +7108,7 @@ class RoutedMoE(nnx.Module):
       forced_routed_experts: jax.Array | None = None,
       token_mask: jax.Array | None = None,
       moe_qwag_weight_amax: tuple[jax.Array, jax.Array, jax.Array] | None = None,
+      shared_expert: tuple[jax.Array, jax.Array, jax.Array] | None = None,
   ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
     """Executes the routed MoE block.
 
@@ -7161,7 +7182,10 @@ class RoutedMoE(nnx.Module):
           routing_indices=routing_indices,
           routing_weights=routing_weights,
           out_sharding=out_sharding,
+          shared_expert=shared_expert,
       )
+    if shared_expert is not None:
+      raise ValueError("a fused shared expert (te_moe_shared_expert_overlap) needs te_moe_block=True")
 
     gate_logits, pre_bias_logits = self.gate(routing_inputs)
 
@@ -7461,6 +7485,31 @@ class RoutedAndSharedMoE(nnx.Module):
       A tuple containing the combined MoE output (routed + shared),
       the load balance loss, and any routed bias updates.
     """
+    if self.config.te_moe_shared_expert_overlap:
+      # Prototype (chain C): the shared expert runs inside TE moe(): forward in the overlapped forward combine's
+      # PDL chain, backward unfused (TE's custom VJP); TE's output includes it.
+      se = self.shared_experts
+      if (
+          self.config.fused_mlp
+          or tuple(self.config.mlp_activations) != ("silu", "linear")
+          or se.activations_limit is not None
+          or se.mlp_layer_norm is not None
+          or se.use_bias
+      ):
+        raise ValueError("te_moe_shared_expert_overlap needs a SwiGLU shared expert with separate wi_0 / wi_1")
+      shared_expert = tuple(
+          jnp.asarray(m.kernel[...], self.config.dtype) for m in (se.wi_0, se.wi_1, se.wo)
+      )
+      return self.routed_moe(
+          inputs,
+          gate_inputs=gate_inputs,
+          out_sharding=out_sharding,
+          input_ids=input_ids,
+          forced_routed_experts=forced_routed_experts,
+          token_mask=token_mask,
+          moe_qwag_weight_amax=moe_qwag_weight_amax,
+          shared_expert=shared_expert,
+      )
     routed_experts, load_balance_loss, moe_bias_updates = self.routed_moe(
         inputs,
         gate_inputs=gate_inputs,
@@ -7470,8 +7519,17 @@ class RoutedAndSharedMoE(nnx.Module):
         token_mask=token_mask,
         moe_qwag_weight_amax=moe_qwag_weight_amax,
     )
+    shared_inputs = inputs
+    if os.environ.get("MAXTEXT_SE_MXFP8_UNFUSED") == "1":
+      # Study knob (calibration of te_moe_shared_expert_overlap's numerics; not for production): the shared expert
+      # computed separately with TE's unfused MXFP8 GEMMs (the backward that te_moe_shared_expert_overlap uses, here
+      # also in the forward) instead of its MlpBlock's quantization.
+      from transformer_engine.jax import moe as te_moe_mod  # pylint: disable=import-outside-toplevel
+      se = self.shared_experts
+      se_w = tuple(jnp.asarray(m.kernel[...], self.config.dtype) for m in (se.wi_0, se.wi_1, se.wo))
+      return routed_experts + te_moe_mod._shared_expert_unfused(inputs, *se_w), load_balance_loss, moe_bias_updates  # pylint: disable=protected-access
     shared_experts = self.shared_experts(
-        inputs,
+        shared_inputs,
         intermediate_sharding=intermediate_sharding,
         out_sharding=out_sharding,
     )

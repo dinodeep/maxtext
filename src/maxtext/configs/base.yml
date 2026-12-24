@@ -356,6 +356,8 @@ te_moe_block: false # whether to use TransformerEngine's MoEBlock for routed MoE
 te_moe_disable_cudnn_gmm_fusion: false # force te_moe.moe(..., use_cudnn_fusion=False); false leaves TransformerEngine's default unchanged
 te_moe_quantize_before_fsdp_all_gather: false # true: quantize TE MoE weights before FSDP all-gather; false: quantize after
 te_moe_enable_ep_overlap: false
+te_moe_shared_expert_overlap: False  # prototype: shared expert in TE moe()'s forward-combine PDL chain (chain C), backward unfused
+te_moe_fused_shared_expert: False  # superseded by te_moe_shared_expert_overlap (raises when True)
 te_moe_native_weight_layout: false
 te_moe_ep_overlap_kernel_dir: ""
 te_moe_ep_max_num_sms: 0

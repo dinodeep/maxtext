@@ -1474,6 +1474,18 @@ def maybe_bootstrap_te_moe(config, mesh, shaped_batch):
       os.environ["NVTE_MOE_OVERLAP"] = config.te_moe_ep_overlap_kernel_dir
       os.environ["NVTE_ENABLE_CUTEDSL_BACKEND"] = "1"
     bootstrap_kwargs["num_topk"] = config.num_experts_per_tok
+  if config.te_moe_shared_expert_overlap:
+    # Chain C (prototype): the forward combine with the shared expert splits off the last chunk's push onto the comm
+    # SMs (group setting) and runs V3's flag-gated SE -> reduce; the dispatch backward stays unsplit. The env defaults
+    # are read by TE / NCCL EP per call or at group creation, so set them before the bootstrap; explicit values win.
+    bootstrap_kwargs["combine_push_last_chunk_sms"] = config.te_moe_ep_max_num_sms
+    for name, value in (
+        ("NVTE_EP_SE_MODE", "31"),
+        ("NVTE_EP_SE_SPLIT", "1"),
+        ("NCCL_EP_HT_PUSH_LAST_TRIGGER_FIRST", "1"),
+        ("NVTE_EP_BWD_NO_LAST_CHUNK_SPLIT", "1"),
+    ):
+      os.environ.setdefault(name, value)
 
   with jax.set_mesh(mesh), mesh:
     max_logging.log(
