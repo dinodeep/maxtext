@@ -840,6 +840,72 @@ def _total_exposed_us(
   return total
 
 
+_GTE_INDEX_RE = re.compile(r"\bindex=(\d+)")
+_PASSTHROUGH_OPCODES = frozenset(("get-tuple-element", "bitcast"))
+
+
+def _loop_carried_war_floor(async_start, positions: dict) -> int:
+  """Lowest position async_start may take without a loop-carried write-after-read race.
+
+  In a while body, XLA's copy insertion elides the copy between a loop-carried
+  parameter element and the ROOT tuple element that replaces it when, in the
+  schedule it saw, every reader of the old value runs before the value's new
+  producer starts. For an async collective whose done output feeds ROOT element
+  i directly (e.g. the pipelined weight all-gather for the next iteration), the
+  output buffer is then the same buffer as parameter element i, and the
+  collective writes it from the *start* on. Hoisting the start above a reader of
+  parameter element i makes the collective overwrite data that reader still
+  needs. Returns 1 + the position of the last such reader (0 if none).
+  """
+  try:
+    done = [u for u in async_start.users() if _opcode_str(u).endswith("-done")]
+    if len(done) != 1:
+      return 0
+    root = param = None
+    for inst in positions:
+      opc = _opcode_str(inst)
+      if opc == "parameter":
+        param = inst
+      elif not list(inst.users()) and opc == "tuple":
+        root = inst
+    if root is None or param is None:
+      return 0
+
+    # Values that alias the done's output buffers (through gte/bitcast only).
+    aliases, queue = set(), [done[0]]
+    while queue:
+      v = queue.pop()
+      if v in aliases:
+        continue
+      aliases.add(v)
+      queue.extend(u for u in v.users() if _opcode_str(u) in _PASSTHROUGH_OPCODES)
+    slots = {i for i, op in enumerate(root.operands()) if op in aliases}
+    if not slots:
+      return 0
+
+    floor = 0
+    for gte in param.users():
+      if _opcode_str(gte) != "get-tuple-element":
+        continue
+      m = _GTE_INDEX_RE.search(gte.to_string())
+      if not m or int(m.group(1)) not in slots:
+        continue
+      queue, seen = [gte], set()
+      while queue:
+        v = queue.pop()
+        if v in seen:
+          continue
+        seen.add(v)
+        for u in v.users():
+          if _opcode_str(u) in _PASSTHROUGH_OPCODES:
+            queue.append(u)
+          elif u is not root and u in positions and positions[u] + 1 > floor:
+            floor = positions[u] + 1
+    return floor
+  except Exception:  # bindings missing: be conservative and do not constrain
+    return 0
+
+
 def _earliest_legal_pos(
     async_start,
     positions: dict,
@@ -892,6 +958,11 @@ def _earliest_legal_pos(
       if cp_pos is not None and cp_pos + 1 > floor:
         floor = cp_pos + 1
         blocker = None
+
+  war_floor = _loop_carried_war_floor(async_start, positions) if _opcode_str(async_start).endswith("-start") else 0
+  if war_floor > floor:
+    floor = war_floor
+    blocker = None
 
   # The floor only grows as the walk proceeds, so early candidates may
   # already sit before the final one.
@@ -2747,6 +2818,58 @@ def _reorder_to_fixed_point(module, schedule, module_name: str) -> bool:
   return changed
 
 
+def _repair_loop_carried_war(module, schedule, module_name: str) -> bool:
+  """Final safety net for loop-carried write-after-read races (job 1727579).
+
+  `_earliest_legal_pos` keeps a hoisted async start below the readers of the loop-carried parameter element its done
+  replaces (`_loop_carried_war_floor`). Other moves can still end with such a reader *after* the start: e.g. a
+  pipelined reduce-scatter of the previous iteration's MoE weight gradient (reader of parameter element i) placed
+  after the TE EP `call-start` whose done produces this iteration's gradient into ROOT element i (seen in the C arm's
+  PGLE module, MoE backward scan: reduce-scatter-start moved from before to after the call-start). XLA elided the
+  copy for the original order, so the async op overwrites the buffer the reader still needs. Here every async start
+  with such a reader after it is moved down to just after the last reader (its done must stay after it, and no
+  instruction in between may name it as a control predecessor; otherwise the hazard is only logged).
+  COLLECTIVE_OVERLAP_LOOP_WAR_REPAIR=0 disables it. Returns True if the schedule changed."""
+  if os.environ.get("COLLECTIVE_OVERLAP_LOOP_WAR_REPAIR", "1") == "0":
+    return False
+  changed = False
+  comps, _ = _innermost_first_computations(module, schedule)
+  for comp in comps:
+    for _ in range(256):
+      seq = list(schedule.sequence(comp))
+      positions = {inst: i for i, inst in enumerate(seq)}
+      moved = False
+      for s in seq:
+        if not _opcode_str(s).endswith("-start"):
+          continue
+        floor = _loop_carried_war_floor(s, positions)
+        p = positions[s]
+        if floor <= p + 1:  # no reader after s (s itself may read the element: an in-place update, not a hazard)
+          continue
+        users_before = [u for u in s.users() if u in positions and positions[u] < floor]
+        blocked = [x.name for x in seq[p + 1:floor] if s.name in _control_predecessor_names(x)]
+        if users_before or blocked:
+          _logger.warning(
+              "gpu_collective_overlap_pass [%s]: loop-carried WAR hazard in %s: %s @%d has a reader of its ROOT "
+              "slot's parameter element at %d, cannot move (users %s, control successors %s)",
+              module_name, comp.name, s.name, p, floor - 1, [u.name for u in users_before], blocked)
+          continue
+        _logger.warning(
+            "gpu_collective_overlap_pass [%s]: loop-carried WAR repair in %s: moving %s from %d to after its last "
+            "parameter-element reader at %d", module_name, comp.name, s.name, p, floor - 1)
+        seq = _reinsert(seq, [], floor - 1, s)
+        schedule.set_sequence(comp, seq)
+        moved = changed = True
+        break
+      if not moved:
+        break
+  if changed:
+    schedule.update()
+    schedule.verify()
+    module.set_schedule(schedule)
+  return changed
+
+
 def _compute_collective_overlap(serialized_hlo: bytes) -> Optional[bytes]:
   """Reorder the schedule using the PGLE profile. Runs on rank 0 only; see
   _gpu_collective_overlap_pass."""
@@ -2767,6 +2890,7 @@ def _compute_collective_overlap(serialized_hlo: bytes) -> Optional[bytes]:
 
   if not _reorder_to_fixed_point(module, schedule, module_name):
     return None
+  _repair_loop_carried_war(module, schedule, module_name)
   _log_final_exposed_summary(module, schedule, module_name, "final")
   return module.as_serialized_hlo_module_proto()
 
@@ -2854,7 +2978,11 @@ def _gpu_collective_overlap_pass(serialized_hlo: bytes) -> Optional[bytes]:
   result_bytes: Optional[bytes] = None
   if is_root:
     _t_compute = time.monotonic()
-    result_bytes = _compute_collective_overlap(serialized_hlo)
+    if os.environ.get("COLLECTIVE_OVERLAP_DEBUG_IDENTITY", "0") == "1":
+      # Debug: no reordering, but still share rank 0's (XLA-scheduled) module so all ranks run the same program.
+      result_bytes = serialized_hlo
+    else:
+      result_bytes = _compute_collective_overlap(serialized_hlo)
     _logger.info(
         "gpu_collective_overlap_pass: _compute_collective_overlap done (%s, %.1f ms).",
         "no-op" if result_bytes is None else f"{len(result_bytes)} bytes",
