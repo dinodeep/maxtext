@@ -255,6 +255,9 @@ cast_logits_to_fp32: true # whether to cast the logits to fp32. the higher preci
 # [batch, length, vocab] dlogits is not kept alive until the weight-gradient matmul. Enabling it may increase
 # step time while potentially reducing peak memory.
 tie_lm_head_cotangents: false
+# Main loss only: save the logits in config.dtype (+ fp32 per-token max) for the cross-entropy backward and recompute
+# exp(logits - max) there, instead of saving the fp32 exp_shifted [batch, length, vocab]. Bitwise-identical loss/grads.
+ce_bf16_logits_residual: false
 # Trace the untied LM head's dot inside a jax.sharding.auto_axes region so that XLA folds the transpose back into
 # the gradient dot and the weight gradient comes out in the kernel's stored orientation. Without the region that
 # fold never happens under shard_mode: explicit, because the Sharding custom-call on every dot output is a barrier

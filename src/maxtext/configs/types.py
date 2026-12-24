@@ -849,6 +849,17 @@ class LogitsAndLoss(BaseModel):
   )
   logits_dot_in_fp32: bool = Field(False, description="Use fp32 for the logits dot product for stability.")
   cast_logits_to_fp32: bool = Field(True, description="Whether to cast the final logits to fp32.")
+  ce_bf16_logits_residual: bool = Field(
+      False,
+      description=(
+          "Main training loss (train.py loss_fn): save the logits in the model dtype (config.dtype) plus the fp32 "
+          "per-token max / sum-exp for the cross-entropy backward and recompute exp(logits - max) there, instead of "
+          "saving the fp32 exp_shifted [batch, length, vocab]. Loss and gradients are bitwise identical. "
+          "Lowers peak memory where the loss backward is the peak. "
+          "Requires cast_logits_to_fp32=True, logits_dot_in_fp32=False and num_vocab_tiling=1; MTP and other losses "
+          "are unchanged."
+      ),
+  )
   tie_lm_head_cotangents: bool = Field(
       False,
       description=(
@@ -6876,6 +6887,19 @@ class MaxTextConfig(
           unsupported.append("per_expert_channel with use_ring_of_experts")
       if unsupported:
         raise ValueError(f"{qwag_flag} with absmax weight calibration does not support {', '.join(unsupported)}.")
+    return self
+
+  @model_validator(mode="after")
+  def validate_ce_bf16_logits_residual(self) -> "MaxTextConfig":
+    """Fails a config where `ce_bf16_logits_residual=True` would be inexact or silently do nothing (upstream port)."""
+    if not self.ce_bf16_logits_residual:
+      return self
+    if not self.cast_logits_to_fp32:
+      raise ValueError("ce_bf16_logits_residual=True requires cast_logits_to_fp32=True.")
+    if self.logits_dot_in_fp32:
+      raise ValueError("ce_bf16_logits_residual=True requires logits_dot_in_fp32=False.")
+    if self.num_vocab_tiling != 1:
+      raise ValueError("ce_bf16_logits_residual=True requires num_vocab_tiling=1.")
     return self
 
   @model_validator(mode="after")
