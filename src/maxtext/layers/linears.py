@@ -31,7 +31,7 @@ from flax import nnx
 
 from maxtext.common.common_types import DecoderBlockType, ShardMode, DType, Array, Config, Shape, is_fp8_dtype
 from maxtext.common.common_types import MODEL_MODE_PREFILL, get_quant, get_weight_dtype, is_module_unquantized
-from maxtext.layers import nnx_wrappers, quantizations
+from maxtext.layers import nnx_wrappers, quantizations, te_prequant
 from maxtext.layers import normalizations
 from maxtext.layers.initializers import NdInitializer, nd_dense_init, default_bias_init, Initializer
 from maxtext.layers.quantizations import AqtQuantization as Quant
@@ -809,22 +809,27 @@ class DenseGeneral(nnx.Module):
           and kernel_scale is None
           and not is_fp8_dtype(getattr(kernel, "dtype", None))
       )
-      output = _compute_dot_general_nnx(
-          inputs,
-          kernel,
-          norm_axis,
-          contract_ind,
-          self.matmul_precision,
-          quant_dot_general,
-          _initializing,
-          out_sharding,
-          kernel_scale=kernel_scale,
-          compute_dtype=self.dtype,
-          native_fp8_compute=native_fp8_compute,
-          scale_block_size=self.block_size,
-          act_calibration_method=self.quant.act_calibration_method if native_fp8_compute else "absmax",
-          weight_grad_in_kernel_order=weight_grad_in_kernel_order,
+      # S1 (te_dense_prequantize_once): this layer's once-per-step pre-quantized kernel (None when inactive).
+      te_layer_prequant = (
+          te_prequant.lookup(self, slice_bounds if quantized_slice else None) if quant_dot_general is not None else None
       )
+      with te_prequant.call_scope(te_layer_prequant):
+        output = _compute_dot_general_nnx(
+            inputs,
+            kernel,
+            norm_axis,
+            contract_ind,
+            self.matmul_precision,
+            quant_dot_general,
+            _initializing,
+            out_sharding,
+            kernel_scale=kernel_scale,
+            compute_dtype=self.dtype,
+            native_fp8_compute=native_fp8_compute,
+            scale_block_size=self.block_size,
+            act_calibration_method=self.quant.act_calibration_method if native_fp8_compute else "absmax",
+            weight_grad_in_kernel_order=weight_grad_in_kernel_order,
+        )
 
     if self.bias is not None:
       bias = jnp.asarray(self.bias[...], self.dtype)

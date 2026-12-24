@@ -45,6 +45,7 @@ from maxtext.common.common_types import (
 from maxtext.configs.types import check_forced_routing_support
 from maxtext.layers import attention_mla, linears, mhc, moe, normalizations, quantizations
 from maxtext.layers import fsdp_prefetch, fsdp_prefetch_inhomogeneous, nnx_scan
+from maxtext.layers import te_prequant
 from maxtext.layers.attn_res import _apply_attn_res, attn_res_num_buffer_slots, init_attn_res_buffer
 from maxtext.layers.attentions import Attention
 from maxtext.layers.embeddings import Embed, PositionalEmbedding, attend_on_embedding
@@ -1517,6 +1518,9 @@ class NNXDecoder(nnx.Module):
     )
     use_deferred_norm_grad = bool(defer_psum_axes)
     use_qwag_amax = qwag_amax_fn is not None and not use_kv
+    # S1 (te_dense_prequantize_once): this stack's once-per-step pre-quantized TE dense weights, if any.
+    te_stack_prequant = None if use_kv else te_prequant.stack_prequant(self, layers)
+    use_te_prequant = te_stack_prequant is not None
 
     if track_indexer_state:
       if cached_indexer_state is None:
@@ -1551,6 +1555,12 @@ class NNXDecoder(nnx.Module):
     def layer_fn(carry, scanned_vars):
       # Ensure metadata rank matches the sliced values
       scanned_vars = maxtext_utils_nnx.nnx_remove_scan_axis(scanned_vars, "layers")
+
+      # The S1 pre-quantized weights, when present, are the last scanned input (after the QWAG amax).
+      te_layer_prequant = None
+      if use_te_prequant:
+        *scanned_vars, te_layer_prequant = scanned_vars
+        scanned_vars = tuple(scanned_vars)
 
       # The QWAG amax, when present, is the last scanned input.
       moe_qwag_weight_amax = None
@@ -1612,7 +1622,11 @@ class NNXDecoder(nnx.Module):
       else:
         y_in = carry
 
-      layer_out = layer(y_in, *args, **call_kwargs)
+      if use_te_prequant:
+        with te_prequant.layer_scope(te_prequant.layer_registry(layer, te_layer_prequant)):
+          layer_out = layer(y_in, *args, **call_kwargs)
+      else:
+        layer_out = layer(y_in, *args, **call_kwargs)
 
       if isinstance(layer_out, tuple):
         new_carry_y = layer_out[0]
@@ -1651,6 +1665,19 @@ class NNXDecoder(nnx.Module):
       layer_fn_wrapped = layer_fn
     else:
       layer_fn_wrapped = jax.checkpoint(layer_fn, policy=policy, prevent_cse=prevent_cse)
+
+    # S2 peel (te_dense_pregather_mode=peel, peeled microbatch): gather this layer's FP8 slices in the scan body but
+    # outside the remat (the backward then reads the gathered slice as a scan residual, no re-gather), feed the
+    # gathered slices to the layer, and emit them as an extra stacked scan output ([L, ...], layer axis first).
+    te_emit = use_te_prequant and te_prequant.emit_mode()
+    if te_emit:
+      _te_inner_fn = layer_fn_wrapped
+
+      def layer_fn_wrapped(carry, xs):  # pylint: disable=function-redefined
+        *rest, te_pq = xs
+        te_pq_g = te_prequant.gather_layer(te_pq)
+        new_carry, ys = _te_inner_fn(carry, (*rest, te_pq_g))
+        return new_carry, (ys, te_pq_g)
 
     if use_kv:
       # If kv_caches is provided (e.g., from vLLM), we CANNOT use jax.lax.scan
@@ -1705,7 +1732,12 @@ class NNXDecoder(nnx.Module):
         scan_xs = (params, state)
       if use_qwag_amax:
         scan_xs = scan_xs + (qwag_amax_fn(params),)
+      if use_te_prequant:
+        scan_xs = scan_xs + (te_stack_prequant,)
       scan_res_carry, scanned_state = jax.lax.scan(layer_fn_wrapped, init_scan_carry, scan_xs, unroll=unroll)
+      if te_emit:
+        scanned_state, te_gathered_stack = scanned_state
+        te_prequant.record_emitted(self, layers, te_gathered_stack)
       returned_kv_stacked = None
 
       if track_indexer_state:

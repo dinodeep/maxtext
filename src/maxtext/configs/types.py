@@ -1728,6 +1728,50 @@ class MoEGeneral(BaseModel):
       False,
       description="Quantize TE MoE weight shards before the FSDP all-gather; false quantizes after gathering.",
   )
+  te_dense_prequantize_once: bool = Field(
+      False,
+      description=(
+          "S1: with TE per-tensor current scaling (quantization=te_fp8_currentscaling), quantize the local shards "
+          "of the scanned decoder layers' dense weights (MLA projections, dense MLP) once per step, before the "
+          "gradient-accumulation loop (one batched amax all-reduce), and pass the FP8 shards + per-layer scale_inv "
+          "into the layer scan; TE dense then skips its per-use kernel quantization. The FP8 per-layer all-gather "
+          "is unchanged and the weight gradient still goes to the BF16 master weight."
+      ),
+  )
+  te_dense_pregather_once: bool = Field(
+      False,
+      description=(
+          "S2/M1 (requires te_dense_prequantize_once): all-gather the S1 pre-quantized FP8 dense weight stacks once per "
+          "step, before the gradient-accumulation loop (one bulk all-gather, replicated over every mesh axis), and keep "
+          "them through all forward/backward passes of all microbatches; TE dense then consumes the gathered FP8 kernel "
+          "without a per-layer all-gather. The weight gradient is still reduce-scattered to the BF16 master shard."
+      ),
+  )
+  te_dense_pregather_scope: str = Field(
+      "mla_mlp",
+      description=(
+          "Which weights te_dense_pregather_once gathers: 'mla_mlp' (M1: the S1 set = MLA projections of every scanned "
+          "layer + the dense layers' MLP) or 'all' (S2: M1 + the MoE layers' router kernel, gathered in BF16)."
+      ),
+  )
+  te_dense_pregather_mode: str = Field(
+      "bulk",
+      description=(
+          "How te_dense_pregather_once gathers: 'bulk' (one replicated all-gather of the FP8 stacks before the GA "
+          "loop) or 'peel' (microbatch 1 runs outside the GA loop; its forward layer scans all-gather each layer's "
+          "FP8 weights per layer, pipelined and overlapped as without S2, and emit the gathered weights as stacked "
+          "scan outputs; microbatch 1's backward and the remaining microbatches consume that held stack)."
+      ),
+  )
+  te_moe_router_shard_over_expert: bool = Field(
+      False,
+      description=(
+          "Shard the MoE router (gate) kernel's input dim like the other dense weights: append 'expert' to every "
+          "'embed_router' logical-axis rule (e.g. fsdp x expert instead of fsdp only, replicated over expert). The "
+          "router weight gradient is then one reduce-scatter over all token axes instead of an expert all-reduce + "
+          "an fsdp reduce-scatter."
+      ),
+  )
   te_moe_shared_expert_overlap: bool = Field(
       False,
       description=(
@@ -7183,6 +7227,21 @@ class MaxTextConfig(
       if cp_axes:
         self.context_sharding = cp_axes[0]
 
+    if self.te_moe_router_shard_over_expert:
+      # Shard the router like the dense weights: 'expert' joins every embed_router rule (last, as in 'embed').
+      new_rules = []
+      for rule in self.logical_axis_rules:
+        name, axes = rule[0], rule[1]
+        if name == "embed_router":
+          axes = [axes] if isinstance(axes, str) else list(axes)
+          if "expert" not in axes:
+            axes.append("expert")
+          rule = type(rule)((name, axes)) if isinstance(rule, (list, tuple)) else rule
+        new_rules.append(rule)
+      self.logical_axis_rules = type(self.logical_axis_rules)(new_rules) if isinstance(
+          self.logical_axis_rules, (list, tuple)
+      ) else new_rules
+
     if self.custom_mesh_and_rule is CustomRule.TP_AS_EP:
       # tp-as-ep only rewires the sparse routed-MoE path; reject paths that ignore or override its shardings.
       if not self.sparse_matmul:
@@ -8461,6 +8520,12 @@ class MaxTextConfig(
           )
         if self.use_2d_fsdp_sharding:
           raise ValueError("te_moe_quantize_before_fsdp_all_gather=True does not support 2D FSDP weight sharding.")
+      if self.te_dense_pregather_once and not self.te_dense_prequantize_once:
+        raise ValueError("te_dense_pregather_once=True requires te_dense_prequantize_once=True (S2/M1 gathers the S1 stacks).")
+      if self.te_dense_pregather_mode not in ("bulk", "peel"):
+        raise ValueError(f"te_dense_pregather_mode must be 'bulk' or 'peel', got {self.te_dense_pregather_mode!r}.")
+      if self.te_dense_pregather_scope not in ("mla_mlp", "all"):
+        raise ValueError(f"te_dense_pregather_scope must be 'mla_mlp' or 'all', got {self.te_dense_pregather_scope!r}.")
       if self.te_moe_block and not self.prefuse_moe_weights:
         raise ValueError("te_moe_block=True requires prefuse_moe_weights=True.")
       if (self.te_moe_enable_ep_overlap or self.te_moe_native_weight_layout) and not self.te_moe_block:

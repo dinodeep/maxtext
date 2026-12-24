@@ -1981,12 +1981,25 @@ class TransformerEngineQuantization(Quantization):
           if self._te_comm_gemm_overlap_policy != TeCommGemmOverlapPolicy.DISABLED
           else tex.noop_collective_op_set
       )
+      # S1 (te_dense_prequantize_once): a once-per-step pre-quantized kernel for this call, if any.
+      from maxtext.layers import te_prequant  # pylint: disable=import-outside-toplevel
+
+      prequant = te_prequant.current_call()
+      if prequant is None:
+        return transformer_engine.jax.dense.dense(
+            x,
+            kernel,
+            contracting_dims=contracting_dims,
+            quantizer_set=quantizer_set,
+            collective_op_set=collective_op_set,
+        )
       return transformer_engine.jax.dense.dense(
           x,
           kernel,
           contracting_dims=contracting_dims,
           quantizer_set=quantizer_set,
           collective_op_set=collective_op_set,
+          prequantized_kernel=prequant,
       )
 
     return self._wrap(te_dot_general, "dot_general")

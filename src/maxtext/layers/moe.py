@@ -1204,16 +1204,22 @@ class GateLogit(nnx.Module):
         if self.shard_mode == ShardMode.EXPLICIT
         else None
     )
-    output = linears._compute_dot_general_nnx(
-        inputs,
-        kernel,
-        norm_axis,
-        contract_ind,
-        self.matmul_precision,
-        self.quant_dot_general,
-        _initializing,
-        out_sharding=output_sharding,
-    )
+    # S2 (te_dense_pregather_once, scope 'all'): this layer's once-per-step pre-quantized (and pre-gathered) router
+    # kernel, None when inactive (then this is the regular per-use path).
+    from maxtext.layers import te_prequant  # pylint: disable=import-outside-toplevel
+
+    te_router_prequant = te_prequant.lookup(self) if self.quant_dot_general is not None else None
+    with te_prequant.call_scope(te_router_prequant):
+      output = linears._compute_dot_general_nnx(
+          inputs,
+          kernel,
+          norm_axis,
+          contract_ind,
+          self.matmul_precision,
+          self.quant_dot_general,
+          _initializing,
+          out_sharding=output_sharding,
+      )
     pre_bias_logits = None
 
     if routing_key is not None:

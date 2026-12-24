@@ -358,6 +358,11 @@ moe_topk_before_ep_all_gather: false # ring of experts: run top-k on local token
 te_moe_block: false # whether to use TransformerEngine's MoEBlock for routed MoE layers
 te_moe_disable_cudnn_gmm_fusion: false # force te_moe.moe(..., use_cudnn_fusion=False); false leaves TransformerEngine's default unchanged
 te_moe_quantize_before_fsdp_all_gather: false # true: quantize TE MoE weights before FSDP all-gather; false: quantize after
+te_dense_prequantize_once: false # S1: TE FP8 current scaling, quantize scanned dense weights once per step (before GA)
+te_dense_pregather_once: false # S2/M1 (needs te_dense_prequantize_once): all-gather the S1 FP8 stacks once per step (before GA), hold them through all passes
+te_dense_pregather_scope: 'mla_mlp' # 'mla_mlp' (M1: MLA projections + dense MLP) or 'all' (S2: + MoE-layer router)
+te_dense_pregather_mode: 'bulk' # S2: 'bulk' (one all-gather before the GA loop) or 'peel' (microbatch 1 peeled; its forward gathers per layer and emits the stacks)
+te_moe_router_shard_over_expert: false # shard the MoE router kernel's embed dim over (fsdp, ..., expert) like the dense weights (adds 'expert' to the embed_router rules)
 te_moe_enable_ep_overlap: false
 te_moe_shared_expert_overlap: False  # prototype: shared expert in TE moe()'s forward-combine PDL chain (chain C), backward unfused
 te_moe_fused_shared_expert: False  # superseded by te_moe_shared_expert_overlap (raises when True)
