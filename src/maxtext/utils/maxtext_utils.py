@@ -244,6 +244,9 @@ def _expand_gdn_remat_names(names: list[str]) -> list[str]:
   return list(dict.fromkeys(expanded))
 
 
+TE_MOE_DISPATCH_META = "te_moe_dispatch_meta"  # transformer_engine.jax.moe.EP_DISPATCH_META_CHECKPOINT_NAME
+
+
 def get_save_and_offload_names(config) -> tuple[list[str], list[str]]:
   """Returns the ``(save_names, offload_names)`` split for remat policies built via
   ``jax.checkpoint_policies.save_and_offload_only_these_names``.
@@ -290,6 +293,10 @@ def get_save_and_offload_names(config) -> tuple[list[str], list[str]]:
           "GDN custom remat settings place the same checkpointed tensors in both device HBM and host offload: "
           f"{overlap}. Choose compatible locations for 'gdn' and 'gdn_states'."
       )
+    if getattr(config, "te_moe_ep_save_dispatch_meta", False) and TE_MOE_DISPATCH_META not in save_names:
+      # TE EP dispatch routing metadata + handle (KBs per MoE layer): the backward's rematerialized
+      # dispatch reuses them instead of re-running the prepare and its metadata AllGather.
+      save_names.append(TE_MOE_DISPATCH_META)
     if getattr(config, "context_parallel_attention_load_balance_hoist_ids", False) and ATTENTION_LB_IDS not in save_names:
       # On device: the saved value depends only on the batch, so jax.lax.scan keeps one copy, outside the layer loop.
       save_names.append(ATTENTION_LB_IDS)

@@ -6977,6 +6977,15 @@ class RoutedMoE(nnx.Module):
     )
 
     checkpoint_kwargs = _get_te_moe_checkpoint_kwargs(te_moe.moe)
+    if self.config.te_moe_ep_save_dispatch_meta:
+      # Prototype (job hecate-ep-meta-save): TE splits the overlapped dispatch's routing prepare into
+      # its own call whose outputs carry the checkpoint name te_moe_dispatch_meta (saved by the custom
+      # remat policy, see maxtext_utils.get_save_and_offload_names). Read by TE at trace time.
+      if not hasattr(te_moe, "ep_save_dispatch_meta_enabled"):
+        raise ImportError("te_moe_ep_save_dispatch_meta needs the hecate-ep-meta-save TransformerEngine")
+      if not self.config.te_moe_enable_ep_overlap or self.config.remat_policy != "custom":
+        raise ValueError("te_moe_ep_save_dispatch_meta needs te_moe_enable_ep_overlap=true and remat_policy=custom")
+      os.environ["NVTE_EP_SAVE_DISPATCH_META"] = "1"
     cudnn_gmm_fusion_kwargs = _get_te_moe_cudnn_gmm_fusion_kwargs(self.config.te_moe_disable_cudnn_gmm_fusion)
     weight_layout_kwargs = _get_te_moe_weight_layout_kwargs(te_moe.moe, self.te_native_weight_layout)
     overlap_kwargs = _get_te_moe_overlap_kwargs(

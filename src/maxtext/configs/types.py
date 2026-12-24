@@ -3510,6 +3510,16 @@ class RematAndOffload(BaseModel):
       RematLocation.REMAT,
       description="Remat policy for TE EP dispatch outputs: recompute, save on device, or offload.",
   )
+  te_moe_ep_save_dispatch_meta: bool = Field(
+      False,
+      description=(
+          "Prototype (job hecate-ep-meta-save): with the TE EP overlap (te_moe_enable_ep_overlap) and "
+          "remat_policy=custom, run the dispatch's routing prepare as its own call (TE "
+          "NVTE_EP_SAVE_DISPATCH_META=1) and save its outputs (checkpoint name te_moe_dispatch_meta: the "
+          "count/layout metadata and the routing handle, per MoE layer) on device, so the rematerialized "
+          "dispatch in the backward reuses them and issues no metadata AllGather."
+      ),
+  )
   moe_mlpwi_0: RematLocation = Field(
       RematLocation.REMAT,
       description="Remat policy for the first part of a gated MoE's output.",
