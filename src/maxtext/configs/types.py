@@ -1728,6 +1728,15 @@ class MoEGeneral(BaseModel):
       False,
       description="Quantize TE MoE weight shards before the FSDP all-gather; false quantizes after gathering.",
   )
+  mla_fused_down_proj: bool = Field(
+      False,
+      description=(
+          "MLA (q_lora_rank > 0, self-attention): compute the query and KV latent down-projections (wq_a, wkv_a) as one "
+          "GEMM x @ concat([wq_a, wkv_a], -1) and split the output; the two weights stay separate parameters. With "
+          "te_dense_prequantize_once the concatenated kernel is pre-quantized as one FP8 stack (one per-layer scale "
+          "over both weights). Backward: one dgrad and one wgrad GEMM."
+      ),
+  )
   te_dense_prequantize_once: bool = Field(
       False,
       description=(

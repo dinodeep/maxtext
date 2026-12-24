@@ -840,6 +840,67 @@ class DenseGeneral(nnx.Module):
       output += bias
     return output
 
+  def _plain_kernel(self):
+    """The kernel as `__call__` reads it on the unquantized-weight path, cast to the compute dtype."""
+    if hasattr(self.kernel, "get_value"):
+      kernel = self.kernel.get_value()
+    elif isinstance(self.kernel, (dict, nnx.State)) and "value" in self.kernel:
+      kernel = self.kernel["value"]
+    else:
+      kernel = getattr(self.kernel, "value", self.kernel)
+    if hasattr(kernel, "value"):
+      kernel = kernel.value
+    return jnp.asarray(kernel, self.dtype)
+
+  def fused_out_call(self, inputs: Array, others: Sequence["DenseGeneral"], prequant_key: str | None = None) -> Array:
+    """`mla_fused_down_proj`: one dot of `inputs` with the kernels of `self` and `others` concatenated on the (single)
+    output-feature axis; returns the concatenated output (the caller splits it). The parameters stay separate: the
+    concatenation is part of the traced computation, so each weight gets its slice of the fused weight gradient.
+    The quantizer and dot_general of `self` are used for the fused dot; with S1 the pre-quantized stack registered
+    under `self` with slice key `prequant_key` is used (None -> TE quantizes the concatenated kernel itself)."""
+    mods = (self,) + tuple(others)
+    for m in mods:
+      if (
+          m.bias is not None
+          or m.kernel_scale is not None
+          or len(m.out_features_shape) != 1
+          or tuple(m.in_features_shape) != tuple(self.in_features_shape)
+          or tuple(m.axis) != tuple(self.axis)
+          or type(m.quant) is not type(self.quant)  # pylint: disable=unidiomatic-typecheck
+          or m.parameter_memory_host_offload
+          or (m.gathered_kernel_axes is not None)
+          or quantizations.in_serve_mode(m.quant)
+      ):
+        raise ValueError("fused_out_call: needs bias-free, unscaled, 1-D-output DenseGenerals with equal inputs/quant")
+    inputs = jnp.asarray(inputs, self.dtype)
+    norm_axis = normalize_axes(self.axis, inputs.ndim)
+    kernels = []
+    for m in mods:
+      k = m._maybe_two_stage_all_gather(m._plain_kernel())  # pylint: disable=protected-access
+      if m.shard_mode != ShardMode.EXPLICIT:
+        k = route_dense_weight_grad(k, m.kernel_axes)
+      kernels.append(k)
+    kernel = jnp.concatenate(kernels, axis=-1)
+    contract_ind = tuple(range(0, len(self.axis)))
+    quant_dot_general = self.quant_dot_general
+    prequant = None
+    if quant_dot_general is not None and prequant_key is not None:
+      prequant = te_prequant.lookup(self, prequant_key)
+    with te_prequant.call_scope(prequant):
+      return _compute_dot_general_nnx(
+          inputs,
+          kernel,
+          norm_axis,
+          contract_ind,
+          self.matmul_precision,
+          quant_dot_general,
+          False,
+          None,
+          kernel_scale=None,
+          compute_dtype=self.dtype,
+          scale_block_size=self.block_size,
+      )
+
 
 class Dropout(nnx.Dropout):
   """Forked nnx.Dropout that is easier to use with bridge"""

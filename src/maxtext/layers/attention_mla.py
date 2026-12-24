@@ -60,6 +60,7 @@ from maxtext.common.common_types import (
     PREFILL_KV_BATCH,
     PREFILL_LENGTH,
     AttentionType,
+    ShardMode,
     DEFAULT_MASK_VALUE,
 )
 
@@ -935,7 +936,7 @@ class MLA(Attention):
     return MXFP8AttnSources(q_a, q_b, k_a, k_b, v_a, (q_spec, k_spec, v_spec))
 
   def mla_query_projection(
-      self, inputs_q: Array, inputs_positions: Array, model_mode
+      self, inputs_q: Array, inputs_positions: Array, model_mode, low_rank_q_fused: Optional[Array] = None
   ) -> tuple[jax.Array, Optional[jax.Array]]:
     """Query projection for MLA, e.g. includes LoRA if q_lora_rank > 0."""
     # specify query logical name
@@ -963,8 +964,11 @@ class MLA(Attention):
       q_nope, q_pe = jnp.split(q, [self.qk_nope_head_dim], axis=-1)
     else:
       # LoRA path
-      low_rank_q = self.wq_a(inputs_q, out_sharding=wqa_out_sharding)  # [B, L, q_lora_rank]
-      low_rank_q = checkpoint_name(low_rank_q, "query_wa_proj")
+      if low_rank_q_fused is not None:
+        low_rank_q = low_rank_q_fused  # mla_fused_down_proj: the q part of the fused [wq_a | wkv_a] GEMM
+      else:
+        low_rank_q = self.wq_a(inputs_q, out_sharding=wqa_out_sharding)  # [B, L, q_lora_rank]
+        low_rank_q = checkpoint_name(low_rank_q, "query_wa_proj")
       low_rank_q = self.q_norm(low_rank_q)  # RMSNorm on low rank
       low_rank_q = checkpoint_name(low_rank_q, "mla_q")
       sliced_q = self.config.mla_sliced_wq_b_fp8 and self.wq_b.quant is not None
@@ -1182,15 +1186,51 @@ class MLA(Attention):
       ar_kv_cache = None
     return [prefill_kv_cache, ar_kv_cache]
 
-  def mla_kv_projection(self, inputs: Array, inputs_positions: Array, decoder_segment_ids, model_mode, previous_chunk):
+  def _mla_fused_down_projection(self, inputs_q: Array, same_qkv_inputs: bool):
+    """`mla_fused_down_proj`: wq_a and wkv_a as one GEMM, inputs @ [wq_a | wkv_a] -> split into the q latent
+    [.., q_lora_rank] and the kv latent [.., kv_lora_rank + qk_rope_head_dim]. Returns (None, None) when inactive
+    (flag off, no q LoRA, cross attention, explicit sharding). The fused output carries the checkpoint name
+    `query_wa_proj` when `query_wa_proj` and `kv_wa_proj` have the same remat policy (one saved residual, no slice
+    copies), otherwise each part carries its own name."""
+    from maxtext.layers import te_prequant  # pylint: disable=import-outside-toplevel
+
+    if (
+        not te_prequant.fused_down_active(self.config)
+        or self.q_lora_rank == 0
+        or not same_qkv_inputs
+        or self.config.shard_mode == ShardMode.EXPLICIT
+    ):
+      return None, None
+    fused = self.wq_a.fused_out_call(inputs_q, (self.wkv_a,), prequant_key=te_prequant.FUSED_DOWN)
+    same_policy = getattr(self.config, "query_wa_proj", None) == getattr(self.config, "kv_wa_proj", None)
+    if same_policy:
+      fused = checkpoint_name(fused, "query_wa_proj")
+    low_rank_q, low_rank_kv = jnp.split(fused, [self.q_lora_rank], axis=-1)
+    if not same_policy:
+      low_rank_q = checkpoint_name(low_rank_q, "query_wa_proj")
+      low_rank_kv = checkpoint_name(low_rank_kv, "kv_wa_proj")
+    return low_rank_q, low_rank_kv
+
+  def mla_kv_projection(
+      self,
+      inputs: Array,
+      inputs_positions: Array,
+      decoder_segment_ids,
+      model_mode,
+      previous_chunk,
+      low_rank_fused: Optional[Array] = None,
+  ):
     """MLA key/value projection with integrated rotary embedding."""
     if model_mode == MODEL_MODE_PREFILL:
       wka_logical_name = (PREFILL_KV_BATCH, PREFILL_LENGTH, KV_LORA_UP_PROJ)
     else:
       wka_logical_name = (KV_BATCH, LENGTH, KV_LORA_UP_PROJ)
     wkva_out_sharding = create_sharding(self.mesh, wka_logical_name)
-    low_rank = self.wkv_a(inputs, out_sharding=wkva_out_sharding)
-    low_rank = checkpoint_name(low_rank, "kv_wa_proj")
+    if low_rank_fused is not None:
+      low_rank = low_rank_fused  # mla_fused_down_proj: the kv part of the fused [wq_a | wkv_a] GEMM
+    else:
+      low_rank = self.wkv_a(inputs, out_sharding=wkva_out_sharding)
+      low_rank = checkpoint_name(low_rank, "kv_wa_proj")
     low_rank_main, low_rank_rope = jnp.split(low_rank, [self.kv_lora_rank], axis=-1)
     low_rank_main = self.kv_norm(low_rank_main)
     low_rank_main = checkpoint_name(low_rank_main, "mla_kv")
@@ -1653,6 +1693,7 @@ class MLA(Attention):
       `return_indexer_state=True`, where `out` has shape `[batch, length, embed_dim]`
       and `new_indexer_state` is `None` when `use_index_share` is disabled.
     """
+    same_qkv_inputs = inputs_q is inputs_kv  # mla_fused_down_proj needs self-attention (one input)
     if model_mode == MODEL_MODE_PREFILL:
       inputs_q = self._maybe_shard_with_logical(inputs_q, self.prefill_input_axis_names)
       inputs_kv = self._maybe_shard_with_logical(inputs_kv, self.prefill_input_axis_names)
@@ -1665,11 +1706,14 @@ class MLA(Attention):
     if model_mode != MODEL_MODE_TRAIN and decoder_segment_ids is None:
       decoder_segment_ids = jnp.ones(inputs_q.shape[:2], dtype=jnp.int32)
 
-    query, low_rank_q = self.mla_query_projection(inputs_q, inputs_positions, model_mode)
+    low_rank_q_fused, low_rank_kv_fused = self._mla_fused_down_projection(inputs_q, same_qkv_inputs)
+    query, low_rank_q = self.mla_query_projection(
+        inputs_q, inputs_positions, model_mode, low_rank_q_fused=low_rank_q_fused
+    )
     if self.config.force_q_layout:
       query = layout.with_layout_constraint(query, DLL(major_to_minor=(0, 2, 3, 1)))
     key, value, cached_values = self.mla_kv_projection(
-        inputs_kv, inputs_positions, decoder_segment_ids, model_mode, previous_chunk
+        inputs_kv, inputs_positions, decoder_segment_ids, model_mode, previous_chunk, low_rank_fused=low_rank_kv_fused
     )
     mxfp8_sources = self._take_mxfp8_sources(query, key, value, model_mode)
     query = checkpoint_name(query, "query_proj")

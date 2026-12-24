@@ -39,8 +39,19 @@ STACKS = ("dense_layers", "moe_layers")
 _SEP = "|"
 
 
+# mla_fused_down_proj: slice key of the fused [wq_a | wkv_a] stack, registered under wq_a's module.
+FUSED_DOWN = "fused_down"
+
+
 def _slice_key(slice_bounds):
+  if isinstance(slice_bounds, str):
+    return slice_bounds
   return "full" if slice_bounds is None else f"{int(slice_bounds[0])}:{int(slice_bounds[1])}"
+
+
+def fused_down_active(config):
+  """mla_fused_down_proj: wq_a and wkv_a run as one GEMM (S1 pre-quantizes their concatenation as one stack)."""
+  return bool(getattr(config, "mla_fused_down_proj", False)) and getattr(config, "q_lora_rank", 0) > 0
 
 
 def _is_te_current_scaling_dense(node):
@@ -112,11 +123,22 @@ def compute_step_prequant(model, params, config):
       continue
     kernel = _get(params, tuple(path) + ("kernel",))
     rel = "/".join(str(p) for p in path[2:])
-    for sb in _slices_for(path, config):
+    slices = _slices_for(path, config)
+    if fused_down_active(config) and "self_attention" in [str(p) for p in path] and str(path[-1]) in ("wq_a", "wkv_a"):
+      if str(path[-1]) == "wkv_a":
+        continue  # quantized together with wq_a below
+      # mla_fused_down_proj: one stack of the concatenated kernel [.., emb, q_lora + kv_lora + rope], one per-layer
+      # scale over both weights (TE's GEMM takes one per-tensor scale per operand).
+      kv_kernel = _get(params, tuple(path[:-1]) + ("wkv_a", "kernel"))
+      kernel = jax.numpy.concatenate([kernel, kv_kernel.astype(kernel.dtype)], axis=-1)
+      slices = [FUSED_DOWN]
+    for sb in slices:
       _dbg = os.environ.get("TE_PREQUANT_DEBUG_ONLY")  # debug bisection: regex on "<stack>/<rel>[<slice>]"
       if _dbg and not re.search(_dbg, f"{path[1]}/{rel}[{_slice_key(sb)}]"):
         continue
-      data, sinv = prequantize_kernel_stack(kernel, layer_axis=config.param_scan_axis, slice_bounds=sb)
+      data, sinv = prequantize_kernel_stack(
+          kernel, layer_axis=config.param_scan_axis, slice_bounds=None if isinstance(sb, str) else sb
+      )
       out.setdefault(str(path[1]), {})[rel + _SEP + _slice_key(sb)] = (data, sinv)
       names.append(f"{path[1]}/{rel}[{_slice_key(sb)}] {tuple(kernel.shape)}")
   max_logging.log(f"te_dense_prequantize_once: {len(names)} pre-quantized weight stacks: {names}")

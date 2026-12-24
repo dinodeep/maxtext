@@ -358,6 +358,7 @@ moe_topk_before_ep_all_gather: false # ring of experts: run top-k on local token
 te_moe_block: false # whether to use TransformerEngine's MoEBlock for routed MoE layers
 te_moe_disable_cudnn_gmm_fusion: false # force te_moe.moe(..., use_cudnn_fusion=False); false leaves TransformerEngine's default unchanged
 te_moe_quantize_before_fsdp_all_gather: false # true: quantize TE MoE weights before FSDP all-gather; false: quantize after
+mla_fused_down_proj: false # MLA: one GEMM x @ [wq_a | wkv_a] (q_lora_rank + kv_lora_rank + rope wide) instead of two; separate params; with S1 one FP8 stack (joint per-layer scale)
 te_dense_prequantize_once: false # S1: TE FP8 current scaling, quantize scanned dense weights once per step (before GA)
 te_dense_pregather_once: false # S2/M1 (needs te_dense_prequantize_once): all-gather the S1 FP8 stacks once per step (before GA), hold them through all passes
 te_dense_pregather_scope: 'mla_mlp' # 'mla_mlp' (M1: MLA projections + dense MLP) or 'all' (S2: + MoE-layer router)
