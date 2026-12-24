@@ -2778,6 +2778,164 @@ def _hoist_host_offload_copy_starts(module, schedule, module_name: str) -> bool:
   return changed
 
 
+# ---------------------------------------------------------------------------
+# Weight all-gather cone hoist (job 1731661, hecate-expert-ag-overlap)
+# ---------------------------------------------------------------------------
+# COLLECTIVE_OVERLAP_HOIST_WEIGHT_AG=fwd|all (default off) moves, in every while body, each large all-gather start
+# whose whole producer cone depends only on loop inputs (parameter / get-tuple-element of the parameter / constants),
+# e.g. the pipelined next-layer expert-weight AG with its qbfag dynamic-slice -> te_grouped_quantize -> slice chain,
+# together with that cone to the earliest position allowed by the cone's leaves, control predecessors and the
+# loop-carried WAR floor (_loop_carried_war_floor). Runs once after the reorder fixed point, so the profile-driven
+# placement cannot move it back. In the 400358 profile the MoE-forward expert AG was issued after the layer's MoE
+# compute (behind the EP combine on the collective stream) and was ~92 % exposed.
+# fwd = only starts whose metadata is not under transpose(...) (forward / non-backward loops); all = every while body.
+# COLLECTIVE_OVERLAP_HOIST_WEIGHT_AG_MIN_MB (default 256): minimum all-gather output size per start (MiB).
+# COLLECTIVE_OVERLAP_HOIST_WEIGHT_AG_MAX_CONE (default 64): give up on larger producer cones.
+_HOIST_WEIGHT_AG = os.environ.get("COLLECTIVE_OVERLAP_HOIST_WEIGHT_AG", "0").strip().lower()
+_HOIST_WEIGHT_AG_MIN_MB = float(os.environ.get("COLLECTIVE_OVERLAP_HOIST_WEIGHT_AG_MIN_MB", "256"))
+_HOIST_WEIGHT_AG_MAX_CONE = int(os.environ.get("COLLECTIVE_OVERLAP_HOIST_WEIGHT_AG_MAX_CONE", "64"))
+_HOIST_LEAF_OPCODES = frozenset(("parameter", "constant", "iota", "partition-id", "replica-id"))
+_HOIST_BAD_OPCODES = frozenset(
+    ("while", "conditional", "call", "send", "recv", "send-done", "recv-done", "infeed", "outfeed", "rng",
+     "all-reduce", "all-gather", "reduce-scatter", "all-to-all", "collective-permute", "async-start", "async-done",
+     "async-update", "copy-start", "copy-done", "custom-call-start")
+)
+_SHAPE_BYTES = {"f8e4m3fn": 1, "f8e5m2": 1, "f8e8m0fnu": 1, "s8": 1, "u8": 1, "pred": 1, "bf16": 2, "f16": 2, "s16": 2,
+                "f32": 4, "s32": 4, "u32": 4, "f64": 8, "s64": 8}
+
+
+def _hoist_ag_output_bytes(text: str) -> int:
+  """Bytes of the gathered outputs of an all-gather start's ((ins), (outs)) shape, else of its whole shape."""
+  head = text.split(" all-gather-start(")[0].split(" async-start(")[0]
+  m = re.search(r"= \(\((.*?)\), \((.*?)\)\)", head)
+  body = m.group(2) if m else head
+  total = 0
+  for dt, dims in re.findall(r"([a-z0-9]+)\[([0-9,]*)\]", body):
+    n = 1
+    for d in dims.split(","):
+      if d:
+        n *= int(d)
+    total += n * _SHAPE_BYTES.get(dt, 0)
+  return total
+
+
+def _hoist_param_cone(async_start, positions: dict):
+  """(cone, leaves_floor) of async_start's producers inside its computation, or (None, reason)."""
+  cone, leaves_floor, queue, seen = set(), 0, list(async_start.operands()), set()
+  while queue:
+    inst = queue.pop()
+    if inst in seen:
+      continue
+    seen.add(inst)
+    if inst not in positions:
+      continue
+    opc = _opcode_str(inst)
+    ops = list(inst.operands())
+    if opc == "parameter":
+      leaves_floor = max(leaves_floor, positions[inst] + 1)
+      continue
+    if opc in _HOIST_LEAF_OPCODES or (opc == "get-tuple-element" and ops and _opcode_str(ops[0]) == "parameter"):
+      # Leaves that only read the loop parameter (or nothing): free to move with the cone (they are often scheduled
+      # right before their first use, which would otherwise pin the floor).
+      cone.add(inst)
+      continue
+    if opc in _HOIST_BAD_OPCODES or opc.endswith("-start") or opc.endswith("-done"):
+      return None, f"producer {inst.name} ({opc})"
+    try:
+      text = inst.to_string()
+    except Exception:
+      return None, f"producer {inst.name} not printable"
+    if "output_to_operand_aliasing" in text or "has_side_effect=true" in text:
+      return None, f"producer {inst.name} aliases or has side effects"
+    cone.add(inst)
+    if len(cone) > _HOIST_WEIGHT_AG_MAX_CONE:
+      return None, f"cone > {_HOIST_WEIGHT_AG_MAX_CONE}"
+    queue.extend(ops)
+  return cone, leaves_floor
+
+
+def _hoist_weight_ag_cones(module, schedule, module_name: str) -> bool:
+  """See _HOIST_WEIGHT_AG. Returns True if any computation's sequence changed."""
+  if _HOIST_WEIGHT_AG not in ("fwd", "all", "1"):
+    return False
+  changed = False
+  comp_by_name = {c.name: c for c in module.computations()}
+  _, while_bodies = _innermost_first_computations(module, schedule)
+  for comp in while_bodies:
+    seq = schedule.sequence(comp)
+    if seq is None:
+      continue
+    seq = list(seq)
+    positions = {inst: i for i, inst in enumerate(seq)}
+    name_to_pos = {inst.name: i for inst, i in positions.items()}
+    starts = [i for i in seq if _is_async_start(i)]
+    for async_start in sorted(starts, key=lambda i: positions[i]):
+      try:
+        key = _resolve_profile_key(async_start, comp_by_name)
+        text = async_start.to_string()
+      except Exception:
+        continue
+      if not key.startswith("all-gather"):
+        continue
+      nbytes = _hoist_ag_output_bytes(text)
+      if nbytes < _HOIST_WEIGHT_AG_MIN_MB * 2**20:
+        continue
+      if _HOIST_WEIGHT_AG == "fwd":
+        leaf_text = text
+        try:
+          root = async_start.async_wrapped_root()
+          if root is not None:
+            leaf_text += root.to_string()
+        except Exception:
+          pass
+        if "transpose(" in leaf_text:
+          continue
+      cone, floor = _hoist_param_cone(async_start, positions)
+      if cone is None:
+        _logger.info("gpu_collective_overlap_pass [%s]: weight-AG hoist skips %s in %s: %s.", module_name,
+                     async_start.name, comp.name, floor)
+        continue
+      moving = set(cone) | {async_start}
+      # Never above the computation's parameter(s) (they may be outside `positions`' walk).
+      floor = max([floor] + [k + 1 for k, i in enumerate(seq) if _opcode_str(i) == "parameter"])
+      for inst in moving:
+        for name in _control_predecessor_names(inst):
+          p = name_to_pos.get(name)
+          if p is not None and seq[p] not in moving:
+            floor = max(floor, p + 1)
+      war = _loop_carried_war_floor(async_start, positions)
+      if war > 0 and _is_async_start(seq[war - 1]):
+        # The last reader is itself async (e.g. the TE EP combine call-start reading this layer's gathered weights):
+        # it reads until its done, so stay after the done.
+        rd = [u for u in seq[war - 1].users() if u in positions]
+        if rd:
+          war = max(war, max(positions[u] for u in rd) + 1)
+      floor = max(floor, war)
+      old = positions[async_start]
+      movers = sorted((i for i in cone if positions[i] >= floor), key=lambda i: positions[i])
+      if floor + len(movers) >= old:
+        continue
+      moved = set(movers) | {async_start}
+      new_seq = [i for i in seq[:floor] if i not in moved] + movers + [async_start] + \
+                [i for i in seq[floor:] if i not in moved]
+      # Producers of moved instructions that sit after floor and are not in the cone would break order: verify.
+      pos2 = {inst: k for k, inst in enumerate(new_seq)}
+      ok = len(new_seq) == len(seq) and all(pos2[o] < pos2[m] for m in movers + [async_start] for o in m.operands() if o in pos2)
+      if not ok:
+        bad = [(m.name, o.name) for m in movers + [async_start] for o in m.operands() if o in pos2 and pos2[o] >= pos2[m]]
+        _logger.info("gpu_collective_overlap_pass [%s]: weight-AG hoist of %s in %s failed the order check "
+                     "(len %d vs %d, floor %d, first violations %s).", module_name, async_start.name, comp.name,
+                     len(new_seq), len(seq), floor, bad[:3])
+        continue
+      seq, positions, name_to_pos = _commit_sequence(schedule, comp, new_seq)
+      changed = True
+      _logger.info(
+          "gpu_collective_overlap_pass [%s]: weight-AG hoist moved %s (%.0f MiB) in %s from pos %d to %d with %d "
+          "producer(s) (cone %d, WAR floor %d).", module_name, async_start.name, nbytes / 2**20, comp.name, old,
+          positions[async_start], len(movers), len(cone), war)
+  return changed
+
+
 def _reorder_to_fixed_point(module, schedule, module_name: str) -> bool:
   """Run _reorder_collectives to a fixed point; returns True if anything changed.
 
@@ -2873,7 +3031,7 @@ def _repair_loop_carried_war(module, schedule, module_name: str) -> bool:
 def _compute_collective_overlap(serialized_hlo: bytes) -> Optional[bytes]:
   """Reorder the schedule using the PGLE profile. Runs on rank 0 only; see
   _gpu_collective_overlap_pass."""
-  if not _profile_costs:
+  if not _profile_costs and _HOIST_WEIGHT_AG not in ("fwd", "all", "1"):
     return None
 
   from jax._src.lib import hlo as _hlo  # pylint: disable=import-outside-toplevel
@@ -2886,9 +3044,16 @@ def _compute_collective_overlap(serialized_hlo: bytes) -> Optional[bytes]:
   _register_host_offload_copies(module)
   module_name = module.name
 
-  _log_profile_coverage_gaps(module, schedule, module_name)
-
-  if not _reorder_to_fixed_point(module, schedule, module_name):
+  changed = False
+  if _profile_costs:
+    _log_profile_coverage_gaps(module, schedule, module_name)
+    changed = _reorder_to_fixed_point(module, schedule, module_name)
+  if _hoist_weight_ag_cones(module, schedule, module_name):
+    changed = True
+    schedule.update()
+    schedule.verify()
+    module.set_schedule(schedule)
+  if not changed:
     return None
   _repair_loop_carried_war(module, schedule, module_name)
   _log_final_exposed_summary(module, schedule, module_name, "final")
