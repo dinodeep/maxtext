@@ -701,6 +701,7 @@ class DenseGeneral(nnx.Module):
       kernel_all_gather_fn: Callable[[Array], Array] | None = None,
       *,
       use_gathered_kernel: bool = True,
+      quantized_slice: bool = False,
   ) -> Array:
     """Applies a linear transformation to the inputs along multiple dimensions.
 
@@ -766,7 +767,7 @@ class DenseGeneral(nnx.Module):
         kernel = jnp.asarray(kernel, self.dtype)
 
     if slice_bounds is not None:
-      if self.quant is not None:
+      if self.quant is not None and not quantized_slice:
         raise ValueError("sliced contraction is only supported when quant is None")
       if is_fp8_dtype(getattr(kernel, "dtype", None)) or kernel_scale is not None:
         kernel = dequantize_weight(kernel, kernel_scale, compute_dtype=self.dtype)
@@ -793,7 +794,9 @@ class DenseGeneral(nnx.Module):
           inputs, kernel, kernel_scale, norm_axis, contract_ind, slice_bounds
       )
     else:
-      quant_dot_general = self.quant_dot_general if slice_bounds is None else None
+      # quantized_slice (fusion C1a): the module quantizer (e.g. TE current scaling, stateless) quantizes the
+      # sliced kernel itself, so each slice gets its own per-tensor scale.
+      quant_dot_general = self.quant_dot_general if (slice_bounds is None or quantized_slice) else None
       # The auto-axes region only buys anything where XLA refuses to fold the
       # transpose away, and it has to own the whole dot to do it -- so it is off
       # under auto sharding and under any quantized path. `self.quant` only covers

@@ -901,6 +901,21 @@ class Attention(BaseModel):
       "autoselected",
       description="The attention algorithm to use (dot_product, flash, cudnn_flash_te, vllm_rpa, vllm_batched_rpa, etc).",
   )
+  te_attention_fp8: Literal["", "mxfp8"] = Field(
+      "",
+      description=(
+          'TE fused attention precision for attention=cudnn_flash_te: "" (BF16/FP16) or "mxfp8" (cuDNN block-scaled '
+          'MXFP8 SDPA via TE DotProductAttention(fp8="mxfp8"); inputs, outputs and input gradients stay BF16).'
+      ),
+  )
+  te_attention_fp8_fused_quant: bool = Field(
+      False,
+      description=(
+          "With te_attention_fp8='mxfp8' and MLA: quantize Q/K/V to MXFP8 directly from their producers (q up-proj, "
+          "kv up-proj, RoPE'd parts) with TE's fused Triton kernel (MXFP8AttnSources); the BF16 concat of Q/K and "
+          "the V slice are no longer materialized. Bit-exact with the default path. Needs NVTE_MXFP8_ATTN_BSHD=1."
+      ),
+  )
   attention_type: Literal["global", "local_sliding", "chunk", "mla", "full", "compressed", "block_diffusion"] = Field(
       "global",
       description=(
@@ -1039,6 +1054,25 @@ class MlaAttention(BaseModel):
           "Whether to slice projection kernel weights before contraction in MLA"
           " instead of running full projection + jnp.split."
       ),
+  )
+  mla_sliced_wkv_b_fp8: bool = Field(
+      False,
+      description=(
+          "Fusion C1a: compute key_nope and value with two sliced wkv_b GEMMs on the module-level quantized (TE)"
+          " path instead of one GEMM + jnp.split (no v slice copy, no d(kv) concat; per-slice FP8 scales)."
+      ),
+  )
+  mla_fused_rope: str = Field(
+      "",
+      description=(
+          "Fusion C1b: MLA query RoPE via a Triton kernel (fusion_kernels.rope importable). '' = stock;"
+          " 'scale' = one pass rope + softmax scale over q (fwd) and dq (bwd), no split/concat (bit-compatible);"
+          " 'inplace' = rope on the rope columns only, in place, softmax scale moved into the cuDNN call."
+      ),
+  )
+  mla_sliced_wq_b_fp8: bool = Field(
+      False,
+      description="Like mla_sliced_wkv_b_fp8 for wq_b (q_nope / q_pe from two sliced GEMMs).",
   )
   use_mla_absorbed_mqa: bool = Field(
       False,

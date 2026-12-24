@@ -664,6 +664,18 @@ def _make_bidirectional_block_mask(bidirectional_mask):
   return bidirectional_block_mask
 
 
+def _te_mla_scale_factor(config) -> float:
+  """Fusion C1b 'inplace': the MLA softmax scale is applied inside cuDNN instead of pre-scaling q."""
+  if getattr(config, "mla_fused_rope", "") != "inplace" or config.attention_type != "mla":
+    return 1.0
+  qk_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
+  scale = qk_head_dim**-0.5
+  if config.max_position_embeddings > config.original_max_position_embeddings:
+    mscale = 0.1 * config.mscale * math.log(config.rope_factor) + 1.0
+    scale = scale * mscale * mscale
+  return scale
+
+
 class AttentionOp(nnx.Module):
   """Attention operation"""
 
@@ -1917,6 +1929,7 @@ class AttentionOp(nnx.Module):
       compress_ratio: int = 0,
       kv_cache_part: str | None = None,
       sequence_load_balanced: bool = False,
+      mxfp8_sources: Any = None,
   ):
     """Apply attention"""
     if self.attention_kernel == "cudnn_flash_jax":
@@ -2110,6 +2123,7 @@ class AttentionOp(nnx.Module):
               segment_positions,
               model_mode,
               sinks=sinks,
+              **({"mxfp8_sources": mxfp8_sources} if mxfp8_sources is not None else {}),
           ),
           None,
           None,
@@ -3159,6 +3173,7 @@ class AttentionOp(nnx.Module):
       segment_positions: Array | None,
       model_mode: str = MODEL_MODE_TRAIN,
       sinks: Array | None = None,
+      mxfp8_sources: Any = None,
   ) -> Array:
     """CUDNN Flash Attention with Transformer Engine.
     1. Stable API, supports MHA, GQA, SWA, Packing and Context Parallelism
@@ -3276,6 +3291,13 @@ class AttentionOp(nnx.Module):
       )
       attn_mask = jnp.where((attn_mask >= DEFAULT_MASK_VALUE * 0.5), 0, 1).astype(jnp.uint8)
 
+    # Optional MXFP8 attention (te_attention_fp8="mxfp8"); only passed when set so older TE builds keep working.
+    te_attention_fp8 = getattr(self.config, "te_attention_fp8", "") or ""
+    dpa_fp8_kwargs = {}
+    if te_attention_fp8:
+      if qkv_layout.startswith("THD"):
+        raise ValueError("te_attention_fp8='mxfp8' does not support packed (THD) inputs in TE.")
+      dpa_fp8_kwargs["fp8"] = te_attention_fp8
     dpa_layer = DotProductAttention(
         head_dim=head_dim,
         num_attention_heads=self.num_query_heads,
@@ -3287,7 +3309,7 @@ class AttentionOp(nnx.Module):
         dtype=self.dtype,
         float32_logits=self.float32_logits,
         qkv_layout=qkv_layout,
-        scale_factor=1.0,
+        scale_factor=_te_mla_scale_factor(self.config),
         transpose_batch_sequence=False,
         window_size=sliding_window_size,
         context_parallel_causal_load_balanced=self.config.context_parallel_load_balance,
@@ -3295,6 +3317,7 @@ class AttentionOp(nnx.Module):
         context_parallel_strategy=self.config.context_parallel_strategy,
         max_segments_per_seq=max_segments_per_seq,
         softmax_type="learnable" if sinks is not None else "vanilla",
+        **dpa_fp8_kwargs,
     )
 
     # lazy_init only for attention sinks: that is the one case where TE declares a variable
@@ -3327,6 +3350,9 @@ class AttentionOp(nnx.Module):
           sequence_descriptor=dummy_attn_mask,
       )
       _inject_te_softmax_offset(dpa_layer, _sinks_to_te_softmax_offset(sinks, self.num_query_heads))
+    if mxfp8_sources is not None:
+      # te_attention_fp8_fused_quant: TE quantizes Q/K/V from their producers (MXFP8AttnSources).
+      return dpa_layer(query, key, value, sequence_descriptor=attn_mask, quantized_qkv=mxfp8_sources)
     return dpa_layer(query, key, value, sequence_descriptor=attn_mask)
 
   def _align_qkv_for_cudnn_flash(
@@ -3762,6 +3788,7 @@ class AttentionOp(nnx.Module):
       pad_kv_total: int = 0,
       compress_ratio: int = 0,
       sequence_load_balanced: bool = False,
+      mxfp8_sources: Any = None,
   ):
     """Applies attention.
 
@@ -3820,6 +3847,7 @@ class AttentionOp(nnx.Module):
         compressed_mask=compressed_mask if pass_comp_to_prefill else None,
         record_max_logits=record_max_logits,
         decoder_segment_ids_kv=decoder_segment_ids_kv,
+        **({"mxfp8_sources": mxfp8_sources} if mxfp8_sources is not None else {}),
         pad_kv_total=pad_kv_total,
         compress_ratio=compress_ratio,
         kv_cache_part="prefill" if model_mode == MODEL_MODE_AUTOREGRESSIVE else None,

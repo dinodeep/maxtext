@@ -74,6 +74,10 @@ from maxtext.utils.sharding import create_sharding
 from maxtext.utils.globals import EPS
 from maxtext.utils import index_share_utils
 
+# Producer tensors of MLA Q/K/V for te_attention_fp8_fused_quant, set by the projections and consumed in the same
+# __call__ (Python trace order), so nothing crosses a trace boundary.
+_MXFP8_SOURCES = {}
+
 PLACEHOLDER_SEQ_LEN = 1
 
 
@@ -888,6 +892,48 @@ class MLA(Attention):
       return self.get_kv_latent(low_rank_main, key_rope)
     return self.mla_get_key_value(low_rank_main, key_rope, model_mode)
 
+  def _mxfp8_fused_quant_enabled(self) -> bool:
+    cfg = self.config
+    return bool(
+        getattr(cfg, "te_attention_fp8_fused_quant", False)
+        and getattr(cfg, "te_attention_fp8", "") == "mxfp8"
+        and cfg.attention == "cudnn_flash_te"
+        and not self.use_absorbed_mqa
+    )
+
+  def _take_mxfp8_sources(self, query, key, value, model_mode):
+    """MXFP8AttnSources for TE (te_attention_fp8_fused_quant), or None to use the default quantization.
+
+    _MXFP8_SOURCES holds, per operand "q"/"k"/"v", (a, b, spec) with operand = concat(a[..., a_off:a_off+da]
+    (* a_mult), b[..., b_off:b_off+db]) along the head dim and spec = (da, a_off, db, b_off, a_mult). The
+    producers differ with the fusion flags: stock MLA (q up-proj + scaled rope part; kv up-proj + k rope),
+    mla_fused_rope (the finished query) and mla_sliced_wkv_b_fp8 (separate key_nope / value GEMM outputs).
+    """
+    srcs = {n: _MXFP8_SOURCES.pop(n, None) for n in ("q", "k", "v")}
+    if not self._mxfp8_fused_quant_enabled() or model_mode != MODEL_MODE_TRAIN or any(v is None for v in srcs.values()):
+      return None
+    if self.use_indexer or self.config.experimental_sa_quant_q_fp8 or self.config.experimental_sa_quant_k_fp8:
+      return None
+    if query.dtype != jnp.bfloat16:
+      return None
+    for (a, b, spec), operand in zip((srcs["q"], srcs["k"], srcs["v"]), (query, key, value)):
+      da, a_off, db, b_off, _ = spec
+      ok = (
+          a.shape[:3] == operand.shape[:3]
+          and a.shape[-1] >= a_off + da
+          and da + db == operand.shape[-1]
+          and (b is None) == (db == 0)
+          and (b is None or (b.shape[:2] == operand.shape[:2] and b.shape[2] in (1, operand.shape[2])
+                             and b.shape[-1] >= b_off + db))
+      )
+      if not ok:
+        return None
+    # pylint: disable=import-outside-toplevel
+    from transformer_engine.jax.cpp_extensions.mxfp8_attention_fused import MXFP8AttnSources
+
+    (q_a, q_b, q_spec), (k_a, k_b, k_spec), (v_a, _, v_spec) = srcs["q"], srcs["k"], srcs["v"]
+    return MXFP8AttnSources(q_a, q_b, k_a, k_b, v_a, (q_spec, k_spec, v_spec))
+
   def mla_query_projection(
       self, inputs_q: Array, inputs_positions: Array, model_mode
   ) -> tuple[jax.Array, Optional[jax.Array]]:
@@ -921,17 +967,41 @@ class MLA(Attention):
       low_rank_q = checkpoint_name(low_rank_q, "query_wa_proj")
       low_rank_q = self.q_norm(low_rank_q)  # RMSNorm on low rank
       low_rank_q = checkpoint_name(low_rank_q, "mla_q")
-      if self.config.use_sliced_mla_proj and self.wq_b.quant is None:
+      sliced_q = self.config.mla_sliced_wq_b_fp8 and self.wq_b.quant is not None
+      if (self.config.use_sliced_mla_proj and self.wq_b.quant is None) or sliced_q:
         q_nope = self.wq_b(
             low_rank_q,
             out_sharding=query_sharding,
             slice_bounds=(0, self.qk_nope_head_dim),
+            quantized_slice=sliced_q,
         )  # [B, L, n_heads, qk_nope_head_dim]
         q_pe = self.wq_b(
             low_rank_q,
             out_sharding=query_sharding,
             slice_bounds=(self.qk_nope_head_dim, self.qk_head_dim),
+            quantized_slice=sliced_q,
         )  # [B, L, n_heads, qk_rope_head_dim]
+      elif self.config.mla_fused_rope and not self.is_nope_layer and not self.use_absorbed_mqa:
+        # Fusion C1b: rope (+ softmax scale) in one Triton pass over the wq_b output; no split / concat.
+        from fusion_kernels.rope import mla_rope_scale  # pylint: disable=import-outside-toplevel
+
+        q = self.wq_b(low_rank_q, out_sharding=query_sharding)  # [B, L, n_heads, qk_head_dim]
+        q = self._maybe_shard_with_logical(q, query_logical_name)
+        pos = inputs_positions
+        if pos is None:
+          pos = jnp.arange(q.shape[1], dtype=jnp.int32)[jnp.newaxis, :]
+        freqs = self.rotary_embedding._gather_freqs_cis(pos.astype(jnp.int32))[:, :, 0, :]  # [B, L, rope/2]
+        cos = jnp.real(freqs).astype(jnp.float32)
+        sin = jnp.imag(freqs).astype(jnp.float32)
+        inplace = self.config.mla_fused_rope == "inplace"
+        query = mla_rope_scale(
+            q, cos, sin, self.qk_nope_head_dim, self.softmax_scale, inplace=inplace,
+            mesh=self.mesh, spec=query_sharding.spec,
+        )
+        query = self._maybe_shard_with_logical(query, query_logical_name)
+        if self._mxfp8_fused_quant_enabled():
+          _MXFP8_SOURCES["q"] = (query, None, (query.shape[-1], 0, 0, 0, None))
+        return query, low_rank_q
       else:
         q = self.wq_b(low_rank_q, out_sharding=query_sharding)  # [B, L, n_heads, qk_head_dim]
         q_nope, q_pe = jnp.split(q, [self.qk_nope_head_dim], axis=-1)
@@ -956,6 +1026,19 @@ class MLA(Attention):
     else:
       query = jnp.concatenate([q_nope, q_pe], axis=-1) * self.softmax_scale
 
+    if (
+        self._mxfp8_fused_quant_enabled()
+        and not self.config.use_sliced_mla_proj
+        and not self.config.mla_sliced_wq_b_fp8
+        and self.q_lora_rank > 0
+        and not getattr(self.config, "sa_q_prescaled_log2e", False)
+    ):
+      # Producers of Q for TE's fused MXFP8 quantization: the up-projection output (its nope part is scaled
+      # in the kernel) and the RoPE part times the same BF16 scale (elementwise, so bit-identical to the
+      # concat * scale above; slicing that concat instead made XLA emit a slow slice-of-concat fusion).
+      dn, dr = self.qk_nope_head_dim, self.qk_rope_head_dim
+      _MXFP8_SOURCES["q"] = (q, q_pe * self.softmax_scale, (dn, 0, dr, 0, self.softmax_scale))
+
     if self.config.experimental_sa_quant_q_fp8:
       query = query.astype(jnp.float8_e4m3fn)
 
@@ -972,11 +1055,13 @@ class MLA(Attention):
       value_logical_name = self.value_axis_names
 
     wkva_out_sharding = create_sharding(self.mesh, key_logical_name)
-    if self.config.use_sliced_mla_proj and self.wkv_b.quant is None:
+    sliced_q = self.config.mla_sliced_wkv_b_fp8 and self.wkv_b.quant is not None
+    if (self.config.use_sliced_mla_proj and self.wkv_b.quant is None) or sliced_q:
       key_nope = self.wkv_b(
           low_rank_main,
           out_sharding=wkva_out_sharding,
           slice_bounds=(0, self.qk_nope_head_dim),
+          quantized_slice=sliced_q,
       )  # [B, L, n_heads, qk_nope_head_dim]
       value = self.wkv_b(
           low_rank_main,
@@ -985,11 +1070,20 @@ class MLA(Attention):
               self.qk_nope_head_dim,
               self.qk_nope_head_dim + self.v_head_dim,
           ),
+          quantized_slice=sliced_q,
       )  # [B, L, n_heads, v_head_dim]
+      if self._mxfp8_fused_quant_enabled():
+        dn, dr, dv = self.qk_nope_head_dim, key_rope.shape[-1], self.v_head_dim
+        _MXFP8_SOURCES["k"] = (key_nope, key_rope, (dn, 0, dr, 0, None))
+        _MXFP8_SOURCES["v"] = (value, None, (dv, 0, 0, 0, None))
     else:
       kv_out = self.wkv_b(low_rank_main, out_sharding=wkva_out_sharding)
       # Split kv_out into key_nope and value parts.
       key_nope, value = jnp.split(kv_out, [self.qk_nope_head_dim], axis=-1)
+      if self._mxfp8_fused_quant_enabled():
+        dn, dr, dv = self.qk_nope_head_dim, key_rope.shape[-1], self.v_head_dim
+        _MXFP8_SOURCES["k"] = (kv_out, key_rope, (dn, 0, dr, 0, None))
+        _MXFP8_SOURCES["v"] = (kv_out, None, (dv, dn, 0, 0, None))
     key_rope = jnp.broadcast_to(key_rope, (key_nope.shape[0], key_nope.shape[1], self.num_query_heads, key_rope.shape[3]))
     key_nope = self._maybe_shard_with_logical(key_nope, key_logical_name)
     key_rope = self._maybe_shard_with_logical(key_rope, key_logical_name)
@@ -1577,6 +1671,7 @@ class MLA(Attention):
     key, value, cached_values = self.mla_kv_projection(
         inputs_kv, inputs_positions, decoder_segment_ids, model_mode, previous_chunk
     )
+    mxfp8_sources = self._take_mxfp8_sources(query, key, value, model_mode)
     query = checkpoint_name(query, "query_proj")
     key = checkpoint_name(key, "key_proj")
     value = checkpoint_name(value, "value_proj")
@@ -1652,6 +1747,7 @@ class MLA(Attention):
         cached_values,
         indexer_mask=indexer_mask,
         record_max_logits=use_qk_clip,
+        **({"mxfp8_sources": mxfp8_sources} if mxfp8_sources is not None else {}),
     )
 
     if self.use_absorbed_mqa:
