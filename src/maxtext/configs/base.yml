@@ -362,6 +362,7 @@ te_dense_prequantize_once: false # S1: TE FP8 current scaling, quantize scanned 
 te_dense_pregather_once: false # S2/M1 (needs te_dense_prequantize_once): all-gather the S1 FP8 stacks once per step (before GA), hold them through all passes
 te_dense_pregather_scope: 'mla_mlp' # 'mla_mlp' (M1: MLA projections + dense MLP) or 'all' (S2: + MoE-layer router)
 te_dense_pregather_mode: 'bulk' # S2: 'bulk' (one all-gather before the GA loop) or 'peel' (microbatch 1 peeled; its forward gathers per layer and emits the stacks)
+te_dense_local_grad_accum: false # (needs te_dense_prequantize_once, GA>1) keep the S1 dense-weight gradients as per-device unreduced partials across microbatches 0..GA-2 (no reduce-scatter); the peeled last microbatch reduce-scatters (accumulated + current) per layer
 te_moe_router_shard_over_expert: false # shard the MoE router kernel's embed dim over (fsdp, ..., expert) like the dense weights (adds 'expert' to the embed_router rules)
 te_moe_enable_ep_overlap: false
 te_moe_shared_expert_overlap: False  # prototype: shared expert in TE moe()'s forward-combine PDL chain (chain C), backward unfused

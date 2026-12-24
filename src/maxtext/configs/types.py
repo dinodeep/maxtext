@@ -1754,6 +1754,16 @@ class MoEGeneral(BaseModel):
           "layer + the dense layers' MLP) or 'all' (S2: M1 + the MoE layers' router kernel, gathered in BF16)."
       ),
   )
+  te_dense_local_grad_accum: bool = Field(
+      False,
+      description=(
+          "Local dense-weight gradients (needs te_dense_prequantize_once and gradient_accumulation_steps > 1): for "
+          "the S1 weight set (MLA projections, dense MLP, router with scope 'all') microbatches 0..GA-2 keep the "
+          "per-device unreduced BF16 weight-gradient partials in a full-size local accumulator (no reduce-scatter); "
+          "the last microbatch is peeled out of the GA loop and reduce-scatters (accumulated + current) per layer in "
+          "its backward layer scans."
+      ),
+  )
   te_dense_pregather_mode: str = Field(
       "bulk",
       description=(
@@ -8522,6 +8532,8 @@ class MaxTextConfig(
           raise ValueError("te_moe_quantize_before_fsdp_all_gather=True does not support 2D FSDP weight sharding.")
       if self.te_dense_pregather_once and not self.te_dense_prequantize_once:
         raise ValueError("te_dense_pregather_once=True requires te_dense_prequantize_once=True (S2/M1 gathers the S1 stacks).")
+      if self.te_dense_local_grad_accum and not self.te_dense_prequantize_once:
+        raise ValueError("te_dense_local_grad_accum=True requires te_dense_prequantize_once=True (it covers the S1 set).")
       if self.te_dense_pregather_mode not in ("bulk", "peel"):
         raise ValueError(f"te_dense_pregather_mode must be 'bulk' or 'peel', got {self.te_dense_pregather_mode!r}.")
       if self.te_dense_pregather_scope not in ("mla_mlp", "all"):

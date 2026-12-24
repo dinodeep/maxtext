@@ -1985,6 +1985,17 @@ class TransformerEngineQuantization(Quantization):
       from maxtext.layers import te_prequant  # pylint: disable=import-outside-toplevel
 
       prequant = te_prequant.current_call()
+      local_grad = te_prequant.current_sink()  # local dense grads: (sink slice, cfg) or None
+      if local_grad is not None:
+        return transformer_engine.jax.dense.dense(
+            x,
+            kernel,
+            contracting_dims=contracting_dims,
+            quantizer_set=quantizer_set,
+            collective_op_set=collective_op_set,
+            prequantized_kernel=prequant,
+            local_grad=local_grad,
+        )
       if prequant is None:
         return transformer_engine.jax.dense.dense(
             x,

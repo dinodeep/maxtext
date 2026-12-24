@@ -143,6 +143,18 @@ def gradient_accumulation_loss_and_grad(
   else:
     grad_func = jax.value_and_grad(_scaled_loss_fn, argnums=4, has_aux=True)
 
+  # Local dense grads (te_dense_local_grad_accum): microbatches 0..GA-2 differentiate w.r.t. the model *and* the
+  # per-device sinks (their cotangents are the unreduced per-device wgrad partials of the S1 dense weights; the dense
+  # kernels get zero); the peeled last microbatch reads the accumulated partials and reduce-scatters per layer.
+  # Explicit signature (nnx.value_and_grad must resolve is_train= to a position; *args/**kwargs cannot).
+  def _lg_accum_loss_fn(model, sinks, config, data, dropout_rng, params, sparsity_state=None, is_train=True):
+    from maxtext.layers import te_prequant  # pylint: disable=import-outside-toplevel
+
+    with te_prequant.local_grad_scope("accum", param_mesh, sinks):
+      return _scaled_loss_fn(model, config, data, dropout_rng, params, sparsity_state, is_train=is_train)
+
+  grad_func_lg_accum = nnx.value_and_grad(_lg_accum_loss_fn, argnums=(0, 1), has_aux=True) if is_nnx else None
+
   # S1 (te_dense_prequantize_once): quantize the scanned layers' TE dense weights once per step, here, before the
   # GA loop; the microbatches read them through te_prequant.step_scope (non-differentiated scan inputs).
   te_step_prequant = None
@@ -150,6 +162,10 @@ def gradient_accumulation_loss_and_grad(
     from maxtext.layers import te_prequant  # pylint: disable=import-outside-toplevel
 
     te_step_prequant = te_prequant.stop_gradient(te_prequant.compute_step_prequant(model, ga_params, config))
+    if getattr(config, "te_dense_local_grad_accum", False) and config.gradient_accumulation_steps > 1:
+      # Local dense grads: materialize the sharded FP8 stacks here. Without the barrier XLA moved the FP8 cast of the
+      # S1 stacks behind the S2 all-gather and gathered the f32 stacks instead (25 GiB of collective memory at 32n).
+      te_step_prequant = jax.lax.optimization_barrier(te_step_prequant)
   # S2/M1 (te_dense_pregather_once): all-gather those FP8 stacks once, here (replicated over the whole mesh), and
   # hold them through every pass of every microbatch; the layers keep their slices replicated (no per-layer AG).
   te_pregather_mesh = None
@@ -159,6 +175,17 @@ def gradient_accumulation_loss_and_grad(
     te_peel = getattr(config, "te_dense_pregather_mode", "bulk") == "peel" and config.gradient_accumulation_steps > 1
     if not te_peel:
       te_step_prequant = te_prequant.pregather(te_step_prequant, te_pregather_mesh)
+  te_local_grad = (
+      is_nnx
+      and te_step_prequant is not None
+      and getattr(config, "te_dense_local_grad_accum", False)
+      and config.gradient_accumulation_steps > 1
+  )
+  te_lg_sinks0 = None
+  if te_local_grad:
+    from maxtext.layers import te_prequant  # pylint: disable=import-outside-toplevel
+
+    te_lg_sinks0 = te_prequant.make_sinks(te_step_prequant, param_mesh, jnp.dtype(config.grad_dtype))
 
   def accumulate_gradient(acc_grad_and_loss, data):
     if te_step_prequant is not None:
@@ -168,15 +195,29 @@ def gradient_accumulation_loss_and_grad(
         return _accumulate_gradient(acc_grad_and_loss, data)
     return _accumulate_gradient(acc_grad_and_loss, data)
 
-  def _accumulate_gradient(acc_grad_and_loss, data):
+  def _accumulate_gradient(acc_grad_and_loss, data, lg_final=False):
     ga_params = acc_grad_and_loss["ga_params"]
     loop_unroll_ctx = max_utils.model_loop_unroll_context(config)
     if is_nnx:
       # Reconstruct the model using the fixed parameters (ga_params)
       # and the advancing non-parameter state (RNGs) from the carry.
       local_model = nnx.merge(graphdef, ga_params, acc_grad_and_loss["rest_state"], copy=True)
-      with loop_unroll_ctx:
-        (_, aux), cur_batch_gradient = grad_func(local_model, config, data, None, None, is_train=True)
+      if te_local_grad and not lg_final:
+        with loop_unroll_ctx:
+          (_, aux), (cur_batch_gradient, sink_grad) = grad_func_lg_accum(
+              local_model, acc_grad_and_loss["te_lg_acc"], config, data, None, None, is_train=True
+          )
+        acc_grad_and_loss["te_lg_acc"] = jax.tree_util.tree_map(
+            lambda a, g: a + g.astype(a.dtype), acc_grad_and_loss["te_lg_acc"], sink_grad
+        )
+      elif te_local_grad:
+        from maxtext.layers import te_prequant  # pylint: disable=import-outside-toplevel
+
+        with loop_unroll_ctx, te_prequant.local_grad_scope("final", param_mesh, acc_grad_and_loss["te_lg_acc"]):
+          (_, aux), cur_batch_gradient = grad_func(local_model, config, data, None, None, is_train=True)
+      else:
+        with loop_unroll_ctx:
+          (_, aux), cur_batch_gradient = grad_func(local_model, config, data, None, None, is_train=True)
       _, _, next_rest_state = nnx.split(local_model, nnx.Param, ...)
       acc_grad_and_loss["rest_state"] = next_rest_state
     else:
@@ -216,6 +257,12 @@ def gradient_accumulation_loss_and_grad(
   }
   if is_nnx:
     init_grad_and_loss["rest_state"] = rest  # pyrefly: ignore[unbound-name]
+  if te_local_grad:
+    init_grad_and_loss["te_lg_acc"] = te_lg_sinks0
+    # The last microbatch is peeled out of the GA loop (it reduce-scatters the dense grads).
+    data_last = jax.tree_util.tree_map(lambda x: x[-1], data)
+    data = jax.tree_util.tree_map(lambda x: x[:-1], data)
+  n_loop = config.gradient_accumulation_steps - (1 if te_local_grad else 0)
 
   if te_peel:
     # S2 peel (te_dense_pregather_mode=peel): microbatch 0 runs outside the GA loop. Its forward layer scans gather
@@ -250,7 +297,12 @@ def gradient_accumulation_loss_and_grad(
     # limit, 191.05 GiB); 'none' drops the barrier (+30 GiB on the 1-node proxy). Experimental knobs, job 1727579.
     barrier_mode = os.environ.get("MAXTEXT_TE_PEEL_BARRIER", "all")
     if barrier_mode == "all":
+      # Local dense grads: keep the (full-size) local accumulator out of the barrier so that XLA's accumulator folding
+      # still updates it in place in the GA loop (inside the barrier it got a second 22.6 GiB slot at 32n).
+      lg_acc0 = grad_and_loss0.pop("te_lg_acc", None)
       grad_and_loss0, held, data_rest = jax.lax.optimization_barrier((grad_and_loss0, held, data_rest))
+      if lg_acc0 is not None:
+        grad_and_loss0["te_lg_acc"] = lg_acc0
     elif barrier_mode in ("embed", "nonlayer"):
       flat, treedef = jax.tree_util.tree_flatten_with_path(grad_and_loss0["grad"])
       if barrier_mode == "embed":
@@ -273,13 +325,32 @@ def gradient_accumulation_loss_and_grad(
       with te_prequant.step_scope(held, te_pregather_mesh):
         return _accumulate_gradient(acc_grad_and_loss, data)
 
-    grad_and_loss, aux_rest = jax.lax.scan(
-        accumulate_gradient_rest, grad_and_loss0, data_rest, length=config.gradient_accumulation_steps - 1
-    )
-    aux = jax.tree.map(lambda a, b: jnp.concatenate([jnp.asarray(a)[None], b], axis=0), aux0, aux_rest)
+    if n_loop > 1:
+      grad_and_loss, aux_rest = jax.lax.scan(accumulate_gradient_rest, grad_and_loss0, data_rest, length=n_loop - 1)
+      aux = jax.tree.map(lambda a, b: jnp.concatenate([jnp.asarray(a)[None], b], axis=0), aux0, aux_rest)
+    else:
+      grad_and_loss = grad_and_loss0
+      aux = jax.tree.map(lambda a: jnp.asarray(a)[None], aux0)
+    te_last_prequant = held
   else:
-    grad_and_loss, aux = jax.lax.scan(
-        accumulate_gradient, init_grad_and_loss, data, length=config.gradient_accumulation_steps
+    grad_and_loss, aux = jax.lax.scan(accumulate_gradient, init_grad_and_loss, data, length=n_loop)
+    te_last_prequant = te_step_prequant
+  if te_local_grad:
+    from maxtext.layers import te_prequant  # pylint: disable=import-outside-toplevel
+
+    # Peeled last microbatch: its backward layer scans add the accumulated per-device partials to the current wgrad
+    # and reduce-scatter per layer (pipelined by XLA like today's per-microbatch RS). The barrier keeps its forward
+    # from starting before the loop's accumulation is done (only the local accumulators and the loss are tied, so
+    # the other gradients stay visible to XLA's accumulator folding).
+    tied = (grad_and_loss["te_lg_acc"], grad_and_loss["loss"])
+    tied, data_last = jax.lax.optimization_barrier((tied, data_last))
+    grad_and_loss["te_lg_acc"], grad_and_loss["loss"] = tied
+    with te_prequant.step_scope(te_last_prequant, te_pregather_mesh):
+      grad_and_loss, aux_last = _accumulate_gradient(grad_and_loss, data_last, lg_final=True)
+    grad_and_loss.pop("te_lg_acc")
+    aux = jax.tree.map(lambda a, b: jnp.concatenate([a, jnp.asarray(b)[None]], axis=0), aux, aux_last)
+    max_logging.log(
+        f"te_dense_local_grad_accum: {n_loop} microbatch(es) accumulate local dense grads, last one peeled (RS)"
     )
   has_weights = grad_and_loss["total_weights"] > 0
   denominator = jnp.maximum(grad_and_loss["total_weights"], 1)
@@ -303,6 +374,19 @@ def gradient_accumulation_loss_and_grad(
       lambda arr: jnp.where(has_weights, (arr / divisor).astype(arr.dtype), jnp.zeros_like(arr)),
       raw_grads,
   )
+  if os.environ.get("MAXTEXT_GA_GRAD_CHECKSUM", "0") == "1":
+    # Debug (job 1728853): per-leaf gradient checksums (L2 norm and a fixed pseudo-random projection, f32), printed
+    # every step, to compare the gradients of two configurations directly (e.g. local dense grads on vs off).
+    for path, g in jax.tree_util.tree_flatten_with_path(raw_grads)[0]:
+      gf = g.astype(jnp.float32).reshape(-1)
+      proj = jnp.sin(jnp.arange(gf.shape[0], dtype=jnp.float32) * 0.7071 + 0.3)
+      stride = max(1, gf.shape[0] // 64)
+      jax.debug.print(
+          "GRADCHK " + jax.tree_util.keystr(path) + " norm={n:.6e} proj={p:.6e} sample={s}",
+          n=jnp.sqrt(jnp.sum(gf * gf)),
+          p=jnp.sum(gf * proj),
+          s=gf[::stride][:64],
+      )
   scanned_aux = aux
   aux = jax.tree.map(lambda x: jnp.sum(x, axis=0), aux)  # pytype: disable=module-attr
   # The auxiliary losses are per-microbatch means; the step's value is their mean over microbatches (as in `loss`

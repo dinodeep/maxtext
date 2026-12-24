@@ -1521,6 +1521,9 @@ class NNXDecoder(nnx.Module):
     # S1 (te_dense_prequantize_once): this stack's once-per-step pre-quantized TE dense weights, if any.
     te_stack_prequant = None if use_kv else te_prequant.stack_prequant(self, layers)
     use_te_prequant = te_stack_prequant is not None
+    # Local dense grads (te_dense_local_grad_accum): this stack's per-device gradient sinks [L, D, ...], if any.
+    te_stack_sinks = te_prequant.stack_sinks(self, layers) if use_te_prequant else None
+    use_te_sinks = te_stack_sinks is not None
 
     if track_indexer_state:
       if cached_indexer_state is None:
@@ -1560,6 +1563,11 @@ class NNXDecoder(nnx.Module):
       te_layer_prequant = None
       if use_te_prequant:
         *scanned_vars, te_layer_prequant = scanned_vars
+        scanned_vars = tuple(scanned_vars)
+      # Local dense grads: the sinks come right before the pre-quantized weights.
+      te_layer_sinks = None
+      if use_te_sinks:
+        *scanned_vars, te_layer_sinks = scanned_vars
         scanned_vars = tuple(scanned_vars)
 
       # The QWAG amax, when present, is the last scanned input.
@@ -1623,7 +1631,7 @@ class NNXDecoder(nnx.Module):
         y_in = carry
 
       if use_te_prequant:
-        with te_prequant.layer_scope(te_prequant.layer_registry(layer, te_layer_prequant)):
+        with te_prequant.layer_scope(te_prequant.layer_registry(layer, te_layer_prequant, te_layer_sinks)):
           layer_out = layer(y_in, *args, **call_kwargs)
       else:
         layer_out = layer(y_in, *args, **call_kwargs)
@@ -1732,6 +1740,8 @@ class NNXDecoder(nnx.Module):
         scan_xs = (params, state)
       if use_qwag_amax:
         scan_xs = scan_xs + (qwag_amax_fn(params),)
+      if use_te_sinks:
+        scan_xs = scan_xs + (te_stack_sinks,)
       if use_te_prequant:
         scan_xs = scan_xs + (te_stack_prequant,)
       scan_res_carry, scanned_state = jax.lax.scan(layer_fn_wrapped, init_scan_carry, scan_xs, unroll=unroll)

@@ -30,6 +30,10 @@ _CALL = contextvars.ContextVar("te_prequant_call", default=None)  # (data, scale
 _PREGATHER_MESH = contextvars.ContextVar("te_prequant_pregather_mesh", default=None)  # S2/M1: mesh, stacks replicated
 # S2 peel: {stack: gathered tree} filled by the layer scans of the peeled microbatch, or None (not emitting).
 _EMIT = contextvars.ContextVar("te_prequant_emit", default=None)
+# Local dense grads (`te_dense_local_grad_accum`): {"cfg": LocalGradConfig, "sinks": {stack: {key: [L, D, ...]}}}.
+_LG = contextvars.ContextVar("te_prequant_local_grad", default=None)
+# Mesh axes that shard the activation batch (the wgrad GEMMs' contraction): the local partials are per device over them.
+LOCAL_GRAD_BATCH_AXES = ("data", "fsdp", "fsdp_transpose", "expert")
 
 STACKS = ("dense_layers", "moe_layers")
 _SEP = "|"
@@ -206,14 +210,18 @@ def stack_prequant(decoder, layers):
   return None
 
 
-def layer_registry(layer, layer_prequant):
-  """Maps the merged layer's DenseGeneral modules to their slice of `layer_prequant`."""
+def layer_registry(layer, layer_prequant, layer_sinks=None):
+  """Maps the merged layer's DenseGeneral modules to their slice of `layer_prequant` ((data, scale_inv), plus the
+  local-grad sink slice as a third element when `layer_sinks` is given)."""
   reg = {}
   by_rel = {}
   for key, val in layer_prequant.items():
     rel, sk = key.split(_SEP)
     # S2/M1: keep the pre-gathered slice replicated inside the layer (no-op otherwise).
-    by_rel.setdefault(rel, {})[sk] = replicate(val)
+    val = tuple(replicate(val))
+    if layer_sinks is not None:
+      val = val + (layer_sinks[key],)
+    by_rel.setdefault(rel, {})[sk] = val
   for path, node in nnx.iter_graph(layer):
     rel = "/".join(str(p) for p in path)
     if rel in by_rel:
@@ -255,7 +263,67 @@ def call_scope(prequant):
 
 
 def current_call():
-  return _CALL.get()
+  """(data, scale_inv) of the current dot's pre-quantized kernel, or None."""
+  c = _CALL.get()
+  return None if c is None else tuple(c[:2])
+
+
+def current_sink():
+  """Local dense grads: (sink, LocalGradConfig) for the current dot, or None."""
+  c = _CALL.get()
+  lg = _LG.get()
+  if c is None or len(c) < 3 or lg is None:
+    return None
+  return (c[2], lg["cfg"])
+
+
+def local_grad_axes(mesh):
+  return tuple(a for a in LOCAL_GRAD_BATCH_AXES if a in mesh.shape)
+
+
+def make_sinks(prequant, mesh, dtype):
+  """Zero local-grad accumulators for the S1 stacks: {stack: {key: [L, D, *kernel]}}, dim 1 sharded over the batch
+  axes (D = their size), i.e. one full-size per-device partial-sum slot per device."""
+  import jax.numpy as jnp  # pylint: disable=import-outside-toplevel
+
+  axes = local_grad_axes(mesh)
+  d = 1
+  for a in axes:
+    d *= mesh.shape[a]
+  sh = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, axes))
+  out = jax.tree.map(
+      lambda pq: jax.lax.with_sharding_constraint(jnp.zeros((pq[0].shape[0], d) + tuple(pq[0].shape[1:]), dtype), sh),
+      prequant,
+      is_leaf=lambda v: isinstance(v, tuple),
+  )
+  nbytes = sum(int(v.size) * v.dtype.itemsize for v in jax.tree.leaves(out)) // d
+  max_logging.log(
+      f"te_dense_local_grad_accum: local accumulators over {axes} (D={d}), {nbytes / 2**30:.3f} GiB per device"
+  )
+  return out
+
+
+@contextlib.contextmanager
+def local_grad_scope(mode, mesh, sinks):
+  """Local dense grads: inside, the S1 dense calls run TE dense with local_grad=(sink slice, cfg(mode))."""
+  from transformer_engine.jax.dense import LocalGradConfig  # pylint: disable=import-outside-toplevel # pytype: disable=import-error
+
+  token = _LG.set({"cfg": LocalGradConfig(mode, mesh, local_grad_axes(mesh)), "sinks": sinks})
+  try:
+    yield
+  finally:
+    _LG.reset(token)
+
+
+def stack_sinks(decoder, layers):
+  """Local dense grads: the sinks for `layers` (an attribute of `decoder`), or None."""
+  lg = _LG.get()
+  if not lg:
+    return None
+  for name in STACKS:
+    if getattr(decoder, name, None) is layers and name in lg["sinks"]:
+      return lg["sinks"][name]
+  return None
 
 
 def stop_gradient(tree):
